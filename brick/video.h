@@ -1,5 +1,7 @@
-// The core's frames to the screen through Vulkan: each frame is uploaded into a texture and drawn,
-// filtered, over a whole page of fb0 (panel.h), 4:3 as the PlayStation's picture is.
+// The core's frames to the screen through Vulkan: each frame is uploaded into a texture and drawn, filtered, into a page of
+// fb0 (panel.h), 4:3 as the PlayStation's picture is: the whole page where it is 4:3 (the Brick, the RG40XXH), else centred
+// with black either side (an RG SP's 720 x 480). The Vulkan driver: the Brick's through its system loader, an H700's
+// opened directly (device.h).
 #pragma once
 #include "panel.h"
 
@@ -168,12 +170,16 @@ private:
 	vk::UniqueSampler sampler;
 	vk::UniqueDescriptorPool descriptorPool;
 	vk::UniqueCommandPool commandPool;
-	Page pages[Panel::Pages];
+	Page pages[Panel::MaxPages];
 	uint32_t next = 0;
 	Format textureFormat = Format::RGB565;
 	bool texturesMade = false;
+	// an H700's malisx2 (VK_EXT_host_image_copy): each frame written into its page's texture by the CPU, not copied in by
+	// the GPU (a pass a texel there: about 5 ms of its time a 640 x 480 frame)
+	bool hostCopy = false;
 	bool isReady = false;
 	bool layered = false;
+	bool bars = false;		// the picture narrower than the page: black either side (init)
 	vk::Format depthFormat = vk::Format::eUndefined;
 	VideoLayer *layer = nullptr;
 

@@ -31,12 +31,15 @@ endforeach()
 # PSXRecomp's lean CPU timing (patch 0011): whole-instruction cycles and an inline branch check, for the Brick's CPU;
 # its GPU drawn by Deadstation's Vulkan (psx_gpu.cpp, patch 0012: PSXRecomp's own Vulkan backend left out)
 target_compile_definitions(psx-runtime PRIVATE PSX_LEAN_TIMING=1 PSX_HOST_VK_RENDERER=1)
-set(_ds_sources ${_ds_brick}/host.cpp ${_ds_brick}/host_link.cpp ${_ds_brick}/psx_gpu.cpp ${_ds_brick}/video.cpp ${_ds_brick}/panel.cpp)
+set(_ds_sources ${_ds_brick}/host.cpp ${_ds_brick}/host_link.cpp ${_ds_brick}/psx_gpu.cpp ${_ds_brick}/video.cpp ${_ds_brick}/panel.cpp
+        ${_ds_brick}/device.cpp)
 target_sources(psx-runtime PRIVATE ${_ds_sources} ${_ds_brick}/gl_absent.c ${_ds_spirv})
 set_source_files_properties(${_ds_sources} PROPERTIES
         INCLUDE_DIRECTORIES "${_ds_brick};${DEADSTATION_VULKAN_INCLUDE};${CMAKE_CURRENT_BINARY_DIR}/deadstation_shaders;${_ds_brick}/../psxrecomp/runtime/include")
-# Deadstation starts a module as <exec> <disc>: host_link.cpp makes PSXRecomp's arguments
-target_link_options(psx-runtime PRIVATE -Wl,--wrap=main)
+# Deadstation starts a module as <exec> <disc>: host_link.cpp makes PSXRecomp's arguments; an H700's motor driven from
+# PSXRecomp's rumble (host.cpp); the Vulkan driver opened directly on an H700 (video.cpp)
+target_link_options(psx-runtime PRIVATE -Wl,--wrap=main -Wl,--wrap=SDL_GameControllerRumble)
+target_link_libraries(psx-runtime PRIVATE ${CMAKE_DL_LIBS})
 
 # A module's own Vulkan code and shaders (deadstation_module_layer, deadstation_world_shaders), in its CMakeLists.txt after this file. On another machine than the handheld's this file
 # ends above, so `if(COMMAND ...)` round them.
