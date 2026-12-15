@@ -8,6 +8,7 @@
 
 extern "C" {
 void deadstation_scene_perspective(int) {}
+void (*psx_gpu_triangle_source_hook)(uint32_t) = nullptr;
 void deadstation_triangles(const DeadstationTriangle *, size_t) {}
 void deadstation_glows(const DeadstationGlow *, size_t) {}
 void deadstation_shadows(const DeadstationGlow *, size_t, int) {}

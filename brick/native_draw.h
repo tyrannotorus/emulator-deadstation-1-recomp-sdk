@@ -11,6 +11,9 @@
 // The frame now going to the GPU is 3D whose traced depths are true (perspective-correct in the scene), or not (2D laid
 // out through the GTE: a select screen's portraits), its depths then only an order.
 extern "C" void deadstation_scene_perspective(int on);
+// Told each triangle the GPU takes from the game's packets, before it's drawn: its packet's guest address (a module tagging
+// polygons by what drew them). nullptr: none.
+extern "C" void (*psx_gpu_triangle_source_hook)(uint32_t addr);
 
 // A plugin's polygons in bulk: one block to the render thread rather than three queued calls each. Corners in VRAM pixels
 // (the draw offset included) with their true depths; drawn as the GPU's shaded textured triangles with the current draw area.

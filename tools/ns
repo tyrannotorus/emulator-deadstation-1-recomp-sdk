@@ -1,0 +1,9 @@
+#!/bin/sh
+# Run a command inside the network namespace of a module's PC build that tools/run-pc.sh started (its debug server is
+# on that namespace's 127.0.0.1).   sdk/tools/ns COMMAND...
+pid=""
+for p in $(pgrep -f -- '--debug-port 4370'); do
+	case "$(readlink /proc/$p/exe 2>/dev/null)" in */build-brick/host/module/*) pid=$p; break ;; esac
+done
+[ -n "$pid" ] || { echo "ns: no module's PC build running (sdk/tools/run-pc.sh)" >&2; exit 1; }
+exec nsenter -t "$pid" -U -n --preserve-credentials "$@"

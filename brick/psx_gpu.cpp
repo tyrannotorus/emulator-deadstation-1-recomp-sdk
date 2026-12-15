@@ -8,8 +8,7 @@
 #include "native_draw.h"
 
 extern "C" uint32_t psx_gpu_source_addr(void);	// patch 0028
-// told each triangle's packet address, for a module tagging polygons by what drew them
-extern "C" { void (*psx_gpu_triangle_source_hook)(uint32_t addr) = nullptr; }
+void (*psx_gpu_triangle_source_hook)(uint32_t addr) = nullptr;
 #include "log.h"
 
 #include "psx_gpu_vert.h"

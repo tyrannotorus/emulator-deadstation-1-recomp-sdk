@@ -38,24 +38,8 @@ set_source_files_properties(${_ds_sources} PROPERTIES
 target_link_options(psx-runtime PRIVATE -Wl,--wrap=main -Wl,--wrap=SDL_GameControllerRumble)
 target_link_libraries(psx-runtime PRIVATE ${CMAKE_DL_LIBS})
 
-# A module's own Vulkan code and shaders (deadstation_module_layer, deadstation_world_shaders): deadstation_module's SHADERS and VULKAN_SOURCES. On another machine than the
-# handheld's this file ends above.
-#   deadstation_module_shaders(DIR FILE...): each file in DIR into <file_name_with_underscores>.h, a uint32_t array of that name, for any source of the module to include; DIR on its include path
-#   deadstation_module_sources(FILE...): compiled with the Vulkan headers and this folder on their include paths
-function(deadstation_module_shaders _dir)
-    set(_outs)
-    foreach(_shader ${ARGN})
-        string(REPLACE "." "_" _name ${_shader})
-        set(_out ${CMAKE_BINARY_DIR}/deadstation_shaders/${_name}.h)
-        file(GLOB _includes ${_dir}/*.glsl)
-        add_custom_command(OUTPUT ${_out}
-                COMMAND ${DEADSTATION_GLSLANG} -V --quiet -I${_dir} -I${_ds_brick}/shaders --vn ${_name} -o ${_out} ${_dir}/${_shader}
-                DEPENDS ${_dir}/${_shader} ${_includes})
-        list(APPEND _outs ${_out})
-    endforeach()
-    target_sources(psx-runtime PRIVATE ${_outs})
-    target_include_directories(psx-runtime PRIVATE ${CMAKE_BINARY_DIR}/deadstation_shaders)
-endfunction()
+# A module's own Vulkan code (deadstation_module_layer): deadstation_module's VULKAN_SOURCES, compiled with the Vulkan
+# headers and this folder on their include paths
 function(deadstation_module_sources)
     target_sources(psx-runtime PRIVATE ${ARGN})
     set_source_files_properties(${ARGN} PROPERTIES

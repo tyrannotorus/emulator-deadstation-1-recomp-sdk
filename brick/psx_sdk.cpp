@@ -220,7 +220,7 @@ int onVectorNormalS(CPUState *cpu, uint32_t)
 }
 
 // DEADSTATION_CAPTURE=FILE (a dev's tool): the code that ran interpreted (loaded from the disc as the game played), written
-// every 5 s for overlays/overlay_captures.json (PSXRecomp's tools/merge_captures.py). The runtime starts capturing at a CD DMA, and
+// every 5 s for overlays/overlay_captures.json (tools/merge_captures.py). The runtime starts capturing at a CD DMA, and
 // with the disc as host code there are none; this starts it.
 const char *captureTo = nullptr;
 void captureTick()

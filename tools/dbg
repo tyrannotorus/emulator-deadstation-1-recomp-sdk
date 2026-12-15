@@ -1,0 +1,3 @@
+#!/bin/sh
+# One debug-server command to the module's PC build tools/run-pc.sh started.   sdk/tools/dbg ping
+exec "$(dirname "$0")/ns" python3 "$(dirname "$0")/psxdbg.py" "$@"
