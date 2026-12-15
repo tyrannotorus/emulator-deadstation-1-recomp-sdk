@@ -1,0 +1,15 @@
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -7822,7 +7822,11 @@
+                 /* 24-bit (FMV): packed RGB lives in the CPU mirror — do NOT
+                  * sync_cpu (FBO readback clobbers RGB888). Batch per-scanline
+                  * (see gpu_depth24_present_row) instead of a per-pixel call
+-                 * chain — this loop was the FMV present-side cost. */
++                 * chain — this loop was the FMV present-side cost.
++                 * Local patch 0040: Deadstation's renderer (the only Vulkan built here) gives its sync exactly, its
++                 * uploads first: what the GPU filled or drew since (a movie's borders) is in the CPU's copy as the
++                 * frame is read from it, not what VRAM held before. */
++                vk_renderer_sync_cpu();
+                 depth24_stage_scanout(&di, sdl_pixel_buf, present_w);
+                 vk_renderer_present_cpu(sdl_pixel_buf, (int)present_w,
+                                         (int)present_h,

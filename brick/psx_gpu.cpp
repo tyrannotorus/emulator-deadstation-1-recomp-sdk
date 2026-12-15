@@ -1512,11 +1512,18 @@ int sceneForArea(int bx0, int by0, int bx1, int by1)
 	const int x0 = g.area[0], y0 = g.area[1], x1 = std::min(g.area[2] + 1, VramW), y1 = std::min(g.area[3] + 1, VramH);
 	if (x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0)
 		return refuse("outside VRAM");
+	const auto frameSized = [](int w, int h) { return std::abs(w - g.displayW) <= 8 && std::abs(h - g.displayH) <= 4; };
 	for (int i = 0; i < State::SceneCount; i++)
 	{
 		const State::Scene& sc = g.scenes[i];
 		if (sc.used && x0 >= sc.ax && y0 >= sc.ay && x1 <= sc.ax + sc.aw && y1 <= sc.ay + sc.ah)
+		{
+			// a frame in a frame buffer of the mode before (a 480-line menu's, the frames now 240 lines in its halves): that
+			// one given to VRAM, a scene of the frame's size in its place (in the old one it'd be shown at half its rows)
+			if (frameSized(x1 - x0, y1 - y0) && !frameSized(sc.aw, sc.ah))
+				return sceneCreate(x0, y0, x1 - x0, y1 - y0);
 			return i;
+		}
 	}
 	// what it draws (inside the draw area) at least three quarters in a scene's area: drawn there, clipped to it (a draw
 	// area over more than a frame; full-screen rects that run a pixel or two past their frame)
@@ -1530,11 +1537,11 @@ int sceneForArea(int bx0, int by0, int bx1, int by1)
 			if (ix0 < ix1 && iy0 < iy1 && (int64_t)(ix1 - ix0) * (iy1 - iy0) * 4 >= (int64_t)(bx1 - bx0) * (by1 - by0) * 3)
 				return i;
 		}
-	// inside a rect shown in the last eight frames: a scene for that rect
+	// inside a rect shown in the last eight frames, of the frames' size now: a scene for that rect
 	for (const State::ShownRect& r : g.shownRects)
-		if (r.used && g.texFrame - r.frame <= 8 && x0 >= r.x && y0 >= r.y && x1 <= r.x + r.w && y1 <= r.y + r.h)
+		if (r.used && g.texFrame - r.frame <= 8 && frameSized(r.w, r.h) && x0 >= r.x && y0 >= r.y && x1 <= r.x + r.w && y1 <= r.y + r.h)
 			return sceneCreate(r.x, r.y, r.w, r.h);
-	if (std::abs(x1 - x0 - g.displayW) > 8 || std::abs(y1 - y0 - g.displayH) > 4)
+	if (!frameSized(x1 - x0, y1 - y0))
 		return refuse("in no frame shown, not its size");
 	return sceneCreate(x0, y0, x1 - x0, y1 - y0);
 }
