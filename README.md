@@ -33,9 +33,10 @@ shaders and code, and the SDK gives it the place to put them:
 The module finds the handheld from NextUI's `$PLATFORM` (`brick/device.h`): `tg5040` (the Brick) or `h700` (the RG40XXH, the RG SP); any other
 ends it with the reason in its log. What differs is the SDK's, not the module's:
 
-- **Resolution:** always the handheld's largest, decided here: frames at the screen's own size (the Brick's 1024x768, an H700's: the
-  RG40XXH's 640x480; the PlayStation's 4:3 picture centred where the screen is wider), from VRAM at twice the PlayStation's. A module has no
-  Resolution setting; one an earlier version kept is ignored.
+- **Resolution:** always the handheld's largest and always the PlayStation's 4:3, decided here: the largest 4:3 picture the screen holds
+  (all of the Brick's 1024x768 and the RG40XXH's 640x480; 640x480 in the middle of the RG SP's 720x480, black either side), from VRAM at
+  twice the PlayStation's. A module draws that picture, its layer too (`VideoLayer::Target`'s extent is the picture's); where it goes on
+  the screen is the SDK's. A module has no Resolution setting; one an earlier version kept is ignored.
 - **Vulkan:** the Brick's system loader; on an H700, whose system driver is OpenGL ES only, the driver Deadstation names in
   `DEADSTATION_VULKAN_DRIVER` (malisx2, in its pak: Deadstation 1.1.0 or newer, so such a module `needs = 1.1.0`).
 - **The screen:** frames in fb0's last pages, never NextUI's two, and Deadstation's menu over the module in the two before them (the shared

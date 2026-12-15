@@ -132,6 +132,12 @@ private:
 		vk::UniqueImage depth;
 		vk::UniqueDeviceMemory depthMemory;
 		vk::UniqueImageView depthView;
+		// (apart: the frame and the layer drawn in a picture of its own first)
+		vk::UniqueImage picture;
+		vk::UniqueDeviceMemory pictureMemory;
+		vk::UniqueImageView pictureView;
+		vk::UniqueFramebuffer pictureFramebuffer;
+		vk::DescriptorSet pictureSet;
 		bool timed = false;		// its timestamps written (gpuTimes)
 	};
 	// the GPU's time for each page's commands: begin, after the layer's own passes, end (DEADSTATION_PERF)
@@ -146,7 +152,7 @@ private:
 	uint32_t memoryType(uint32_t bits, vk::MemoryPropertyFlags flags) const;
 	void makeTextures(Format format);
 	vk::UniquePipeline makePipeline(const uint32_t *vert, size_t vertSize, const uint32_t *frag, size_t fragSize,
-			vk::PipelineLayout layout, vk::PrimitiveTopology topology);
+			vk::PipelineLayout layout, vk::PrimitiveTopology topology, vk::Rect2D picture);
 	struct External
 	{
 		vk::ImageView view;
@@ -180,6 +186,10 @@ private:
 	bool isReady = false;
 	bool layered = false;
 	bool bars = false;		// the picture narrower than the page: black either side (init)
+	// a layer where the page has bars (an RG SP's): the frame and the layer drawn in a 4:3 picture of their own, the size the layer is
+	// given (layerTarget), then that placed in the page between its bars. Every module draws a PlayStation's 4:3, whatever the screen
+	bool apart = false;
+	vk::UniquePipeline apartPipeline;	// the frame into such a picture, all of it
 	vk::Format depthFormat = vk::Format::eUndefined;
 	VideoLayer *layer = nullptr;
 

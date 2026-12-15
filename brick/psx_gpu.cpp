@@ -2707,14 +2707,17 @@ bool init()
 		}
 		makeBuffer(g.readback, g.readbackMemory, g.readbackMap, (vk::DeviceSize)VramW * VramH * 2, vk::BufferUsageFlagBits::eTransferDst);
 
-		// the native scene: the panel's size, a depth format; blits between it and VRAM (scaled both ways, filtered)
+		// the native scene: a PlayStation's 4:3, the largest the screen holds (Panel::picture: all of the Brick's 1024 x 768 and an
+		// RG40XXH's 640 x 480, 640 x 480 of an RG SP's 720 x 480), a depth format; blits between it and VRAM (scaled both ways,
+		// filtered). Where the screen is wider, a frame goes through the page's pass and its black bars, never straight into a page
+		// (Video::pageForFrame: a frame the page's size only)
 		{
 			const char *perspective = getenv("DEADSTATION_SCENE_W");
 			g.scenePerspective = perspective == nullptr || strcmp(perspective, "0") != 0;
 			const char *env = getenv("DEADSTATION_SCENE");
 			g.sceneOn = env == nullptr || strcmp(env, "0") != 0;
-			const vk::Extent2D panel = video.panel().extent();
-			g.sceneW = panel.width > 0 ? panel.width : 1024, g.sceneH = panel.height > 0 ? panel.height : 768;
+			const vk::Extent2D picture = video.panel().picture().extent;
+			g.sceneW = picture.width > 0 ? picture.width : 1024, g.sceneH = picture.height > 0 ? picture.height : 768;
 			// with a stencil (the mask bit) first
 			for (vk::Format f : { vk::Format::eD32SfloatS8Uint, vk::Format::eD24UnormS8Uint, vk::Format::eD32Sfloat, vk::Format::eD16Unorm, vk::Format::eX8D24UnormPack32 })
 				if (g.dev.physicalDevice.getFormatProperties(f).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment)
