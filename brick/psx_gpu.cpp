@@ -939,7 +939,9 @@ void pack(const int *area = nullptr)
 		flushUploads();
 	if (!anyDirty())
 		return;
-	// the dirty tiles' bounds (the rest packs to what it already is)
+	// the dirty tiles' bounds, the pass's render area (loaded and stored); only the dirty tiles drawn, run by run along
+	// each tile row: a clean tile between them may hold an upload the scaled image hasn't taken yet (rawNewer, a texture
+	// page not drawn from since), which a pack there would overwrite with the scaled image's older picture
 	int tx0 = 32, ty0 = 32, tx1 = -1, ty1 = -1;
 	const int ax0 = area ? std::max(area[0], 0) / 32 : 0, ay0 = area ? std::max(area[1], 0) / 16 : 0;
 	const int ax1 = area ? std::min(area[0] + area[2] - 1, VramW - 1) / 32 : 31, ay1 = area ? std::min(area[1] + area[3] - 1, VramH - 1) / 16 : 31;
@@ -961,20 +963,34 @@ void pack(const int *area = nullptr)
 	s.cmd->beginRenderPass(vk::RenderPassBeginInfo(*g.packPass, *g.packFramebuffer, vk::Rect2D({ x, y }, vk::Extent2D((uint32_t)w, (uint32_t)h))),
 			vk::SubpassContents::eInline);
 	s.cmd->setViewport(0, vk::Viewport(0, 0, (float)VramW, (float)VramH, 0, 1));
-	s.cmd->setScissor(0, vk::Rect2D({ x, y }, vk::Extent2D((uint32_t)w, (uint32_t)h)));
 	s.cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline(Pack));
 	s.cmd->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *g.layout, 0, g.set, nullptr);
 	Push p {};
 	p.flags[2] = g.scale;
 	ndc(p.rect, x, y, w, h);
 	s.cmd->pushConstants(*g.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(p), &p);
-	s.cmd->draw(4, 1, 0, 0);
+	const auto dirtyTile = [](int t) { return ((g.dirty[t >> 6] >> (t & 63)) & 1) != 0; };
+	for (int ty = ty0; ty <= ty1; ty++)
+		for (int tx = tx0; tx <= tx1;)
+		{
+			if (!dirtyTile(ty * 32 + tx))
+			{
+				tx++;
+				continue;
+			}
+			int e = tx;
+			while (e <= tx1 && dirtyTile(ty * 32 + e))
+			{
+				g.dirty[(ty * 32 + e) >> 6] &= ~(1ull << ((ty * 32 + e) & 63));
+				e++;
+			}
+			s.cmd->setScissor(0, vk::Rect2D({ tx * 32, ty * 16 }, vk::Extent2D((uint32_t)(e - tx) * 32, 16)));
+			s.cmd->draw(4, 1, 0, 0);
+			tx = e;
+		}
 	s.cmd->endRenderPass();
 	barrier(*s.cmd);
 	stampClose(s, stamp);
-	for (int ty = ty0; ty <= ty1; ty++)
-		for (int tx = tx0; tx <= tx1; tx++)
-			g.dirty[(ty * 32 + tx) >> 6] &= ~(1ull << ((ty * 32 + tx) & 63));
 }
 
 vk::Rect2D scissor()
