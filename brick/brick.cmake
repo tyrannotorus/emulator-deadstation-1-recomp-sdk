@@ -1,4 +1,4 @@
-# A recomp module's Brick build (aarch64): included by its CMakeLists.txt after psxrecomp_add_game_runtime.
+# A recomp module's handheld build (aarch64): included by deadstation_module (module.cmake) after psxrecomp_add_game_runtime.
 # The Vulkan presenter shows the runtime's frames (host.cpp, patch 0007); no desktop OpenGL there
 # (gl_absent.c). DEADSTATION_VULKAN_INCLUDE: the folder with the Vulkan headers (tools/build-module.sh).
 if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
@@ -41,8 +41,8 @@ set_source_files_properties(${_ds_sources} PROPERTIES
 target_link_options(psx-runtime PRIVATE -Wl,--wrap=main -Wl,--wrap=SDL_GameControllerRumble)
 target_link_libraries(psx-runtime PRIVATE ${CMAKE_DL_LIBS})
 
-# A module's own Vulkan code and shaders (deadstation_module_layer, deadstation_world_shaders), in its CMakeLists.txt after this file. On another machine than the handheld's this file
-# ends above, so `if(COMMAND ...)` round them.
+# A module's own Vulkan code and shaders (deadstation_module_layer, deadstation_world_shaders): deadstation_module's SHADERS and VULKAN_SOURCES. On another machine than the
+# handheld's this file ends above.
 #   deadstation_module_shaders(DIR FILE...): each file in DIR into <file_name_with_underscores>.h, a uint32_t array of that name, for any source of the module to include; DIR on its include path
 #   deadstation_module_sources(FILE...): compiled with the Vulkan headers and this folder on their include paths
 function(deadstation_module_shaders _dir)
