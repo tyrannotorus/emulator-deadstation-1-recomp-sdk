@@ -1,0 +1,669 @@
+// The disc as host code (psx_sdk.h): no drive. A game's data are files and its music is audio; on the PlayStation they came
+// through a CD drive, here they do not. None of the library's commands reach the drive model, which stays idle: no spin-up,
+// no directory search or table of contents read through it, no seeks, no sector interrupts, no waits on any of it (on the
+// simulated hardware those waits were most of a game's start-up, and an XA stream's events a large share of its frames).
+// The game's own logic above the library (its music monitor, its movie player) stays as it is, and sees:
+//  - a file search: the file found in the image's ISO 9660 tree by host code; the table of contents: the image's tracks;
+//  - a read or play command: the stream starts here, and each vertical blank the sectors due at the drive's speed are
+//    delivered: XA audio sectors (of the filter's file and channel) decoded straight into the SPU's CD input, audio tracks
+//    likewise; for a movie its video sectors written straight into the game's StSetRing ring in the form LIBCD's interrupt
+//    handler leaves them, for the game's own StGetNext and StFreeRing;
+//  - a mix: the volumes those sectors are mixed at.
+// The disc thread: nothing on the game's thread waits for the disc. Reading the image means decompressing it (CHD hunks:
+// milliseconds each, tens of them for a file) on a slow SD card, which stalled frames by up to a quarter of a second. So a
+// batch of reads goes to this thread and its data into RAM at the next blank after they're read; a stream's sectors are read
+// ahead into a queue each blank takes them from.
+#include "psx_sdk.h"
+#include "psx_sdk_internal.h"
+#include "frame.h"
+#include "guest.h"
+
+#include "cpu_state.h"
+#include "mod_plugins.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+extern "C" {
+int psx_native_raw_sector(uint32_t lba, uint8_t *raw);
+int psx_native_track_count(void);
+uint32_t psx_native_track_start(int track);
+uint32_t psx_native_disc_sectors(void);
+void psx_native_xa_start(void);
+double spu_cd_pace(void);
+void psx_native_xa_sector(const uint8_t *raw);
+void psx_native_cdda_sector(const uint8_t *raw);
+void psx_native_cd_mix(uint8_t l_to_l, uint8_t l_to_r, uint8_t r_to_r, uint8_t r_to_l);
+int psx_cdrom_read_user_sector(uint32_t lba, uint8_t *out);
+void psx_dispatch_call(CPUState *cpu, uint32_t addr, uint32_t return_addr);
+void overlay_capture_before_dma(uint32_t load_addr, uint32_t size);
+void overlay_capture_on_dma(uint32_t load_addr, uint32_t size, const uint8_t *data);
+void dirty_ram_mark_executable_range(uint32_t phys, uint32_t len);
+void psx_write_word(uint32_t address, uint32_t value);
+uint8_t *memory_get_ram_ptr(void);
+}
+
+namespace
+{
+uint32_t fromBcd(uint8_t v) { return (v >> 4) * 10u + (v & 15u); }
+
+std::mutex isoLock;			// the image's reader: one caller at a time
+struct Sector
+{
+	uint32_t lba, generation;
+	uint8_t raw[2352];
+};
+constexpr unsigned SectorQueue = 96;
+constexpr uint32_t SectorsAhead = 128;	// about 0.85 s of a stream at double speed
+Sector *sectorQueue = nullptr;
+std::atomic<uint32_t> queueHead { 0 }, queueTail { 0 };	// one writer each: the thread's tail, the blank's head
+std::atomic<uint32_t> workerGeneration { 0 }, workerNext { 0 }, streamAt { 0 };
+struct StreamCommand
+{
+	uint32_t generation = 0, lba = 0, end = 0xFFFFFFFFu;
+	uint8_t mode = 0, file = 0, channel = 0;
+	bool active = false, audioTrack = false, ring = false;
+} streamCommand;
+struct ReadJob
+{
+	PsxDiscRead read {};
+	std::vector<uint8_t> data;
+};
+std::vector<ReadJob> readJobs;
+void (*readsDone)(uint32_t bytes) = nullptr;
+bool readsQueued = false;			// (under discLock) for the thread
+std::atomic<bool> readsRead { false };
+bool readsWaiting = false;			// on the game's thread: a batch handed over, not in RAM yet
+std::mutex discLock;
+std::condition_variable discWake;
+std::once_flag discStarted;
+
+void discThread()
+{
+	StreamCommand stream;
+	uint32_t next = 0;
+	uint32_t generation = 0;
+	for (;;)
+	{
+		bool jobs = false;
+		{
+			std::unique_lock<std::mutex> hold(discLock);
+			for (;;)
+			{
+				if (readsQueued)
+				{
+					readsQueued = false;
+					jobs = true;
+					break;
+				}
+				if (streamCommand.generation != generation)
+				{
+					stream = streamCommand;
+					generation = stream.generation;
+					next = stream.lba;
+					workerNext = next;
+					workerGeneration = generation;
+				}
+				if (stream.active && next < stream.end && queueTail.load() - queueHead.load() < SectorQueue && next < streamAt.load() + SectorsAhead)
+					break;
+				discWake.wait_for(hold, std::chrono::milliseconds(20));
+			}
+		}
+		if (jobs)
+		{
+			for (ReadJob& job : readJobs)
+			{
+				job.data.assign(job.read.size, 0);
+				uint8_t sector[2048];
+				for (uint32_t done = 0, lba = job.read.lba; done < job.read.size; done += 2048, lba++)
+				{
+					std::lock_guard<std::mutex> hold(isoLock);
+					if (!psx_cdrom_read_user_sector(lba, sector))
+					{
+						std::fprintf(stderr, "recomp disc: sector %u unreadable\n", lba);
+						break;
+					}
+					std::memcpy(job.data.data() + done, sector, std::min<uint32_t>(2048, job.read.size - done));
+				}
+			}
+			readsRead = true;
+			continue;
+		}
+		Sector& out = sectorQueue[queueTail.load() % SectorQueue];
+		bool ok;
+		{
+			std::lock_guard<std::mutex> hold(isoLock);
+			ok = psx_native_raw_sector(next, out.raw);
+		}
+		if (!ok)
+		{
+			stream.active = false;
+			continue;
+		}
+		out.lba = next, out.generation = generation;
+		const uint8_t submode = out.raw[0x12];
+		const bool audio = (submode & 0x04) != 0;
+		const bool keep = stream.audioTrack || (audio ? (stream.mode & 0x40) != 0 && ((stream.mode & 0x08) == 0 || (out.raw[0x10] == stream.file && out.raw[0x11] == stream.channel)) : stream.ring);
+		if (keep)
+			queueTail.fetch_add(1);
+		workerNext = ++next;
+	}
+}
+void startThread()
+{
+	std::call_once(discStarted, [] {
+		sectorQueue = new Sector[SectorQueue];
+		std::thread(discThread).detach();
+	});
+}
+void streamTo(uint32_t lba, uint32_t end, bool active, bool audioTrack, bool ring, uint8_t mode, uint8_t file, uint8_t channel)
+{
+	startThread();
+	std::lock_guard<std::mutex> hold(discLock);
+	streamCommand.generation++;
+	streamCommand.lba = lba, streamCommand.end = end, streamCommand.active = active, streamCommand.audioTrack = audioTrack, streamCommand.ring = ring;
+	streamCommand.mode = mode, streamCommand.file = file, streamCommand.channel = channel;
+	streamAt = lba;
+	discWake.notify_one();
+}
+
+// a batch read: its data into RAM as a DMA would
+void readsFinish()
+{
+	readsWaiting = false;
+	uint32_t bytes = 0;
+	for (const ReadJob& job : readJobs)
+	{
+		if (job.read.size == 0)
+			continue;
+		const uint32_t start = job.read.dest & 0x1FFFFC, live = 0x200000;
+		const uint32_t span = std::min(job.read.size, start < live ? live - start : 0u);
+		if (span != 0)
+			overlay_capture_before_dma(start, span);
+		for (uint32_t i = 0; i + 4 <= span; i += 4)
+		{
+			uint32_t word;
+			std::memcpy(&word, job.data.data() + i, 4);
+			psx_write_word(start + i, word);
+		}
+		if (span != 0)
+		{
+			dirty_ram_mark_executable_range(start, span & ~3u);
+			overlay_capture_on_dma(start, span, memory_get_ram_ptr() + start);
+		}
+		bytes += job.read.size;
+	}
+	readJobs.clear();
+	if (readsDone != nullptr)
+		readsDone(bytes);
+}
+
+// ---- the drive, as the libraries' commands see it ----
+PsxStreamAddresses stream;
+void (*position)(uint32_t lba) = nullptr;
+struct HostDrive
+{
+	bool streaming = false, audioTrack = false, trackEnded = false, ring = false;
+	uint32_t lba = 0, loc = 0, trackEnd = 0;
+	uint8_t mode = 0, filterFile = 1, filterChannel = 0;
+	float budget = 0;
+	uint32_t ringWrite = 0;
+	uint32_t generation = 0;
+	uint32_t syncCallback = 0, readyCallback = 0, dataCallback = 0;
+} drive;
+unsigned xaSectors = 0, audioSectors = 0, ringFrames = 0, told = 0;
+
+void driveStop()
+{
+	if (drive.streaming)
+		streamTo(0, 0, false, false, false, 0, 0, 0);
+	drive.streaming = drive.ring = drive.audioTrack = false;
+}
+void driveRead(uint32_t lba, bool ring)
+{
+	if (told++ < 40)
+		std::fprintf(stderr, "recomp disc: stream from sector %u, mode %02X, filter %u/%u%s\n", lba, drive.mode, drive.filterFile,
+				drive.filterChannel, ring ? ", a movie" : "");
+	drive.lba = lba, drive.streaming = true, drive.audioTrack = false, drive.ring = ring, drive.budget = 0;
+	if (ring)
+		drive.ringWrite = 0;
+	psx_native_xa_start();
+	drive.generation = streamCommand.generation + 1;
+	streamTo(lba, 0xFFFFFFFFu, true, false, ring, drive.mode, drive.filterFile, drive.filterChannel);
+}
+void drivePlay(uint32_t lba)
+{
+	if (told++ < 40)
+		std::fprintf(stderr, "recomp disc: audio track from sector %u\n", lba);
+	drive.lba = lba, drive.streaming = true, drive.audioTrack = true, drive.ring = false, drive.trackEnded = false, drive.budget = 0;
+	// to the next track's start
+	drive.trackEnd = psx_native_disc_sectors();
+	const int tracks = psx_native_track_count();
+	for (int t = 1; t <= tracks; t++)
+	{
+		const uint32_t start = psx_native_track_start(t);
+		if (start > lba && start < drive.trackEnd)
+			drive.trackEnd = start;
+	}
+	drive.generation = streamCommand.generation + 1;
+	streamTo(lba, drive.trackEnd, true, true, false, drive.mode, 0, 0);
+}
+// a drive command (CdlSetloc ...), its parameters and its result in guest memory
+void driveCommand(uint32_t command, uint32_t param, uint32_t result)
+{
+	switch (command)
+	{
+	case 0x02:	// Setloc
+		if (param != 0)
+			drive.loc = psx_disc_lba(param);
+		break;
+	case 0x03:	// Play
+		drivePlay(drive.loc);
+		break;
+	case 0x06:	// ReadN
+	case 0x1B:	// ReadS
+		driveRead(drive.loc, false);
+		break;
+	case 0x07:	// Standby
+	case 0x08:	// Stop
+	case 0x09:	// Pause
+		driveStop();
+		break;
+	case 0x0D:	// Setfilter
+		if (param != 0)
+			drive.filterFile = psx_mod_read_byte(param), drive.filterChannel = psx_mod_read_byte(param + 1);
+		break;
+	case 0x0E:	// Setmode
+		if (param != 0)
+			drive.mode = psx_mod_read_byte(param);
+		break;
+	case 0x10:	// GetlocL: the sector's header
+		if (result != 0)
+			psx_disc_loc(drive.lba, result);
+		break;
+	case 0x11:	// GetlocP: where the stream is
+		if (position != nullptr)
+			position(drive.lba);
+		break;
+	default:
+		break;
+	}
+}
+
+// a movie's video sector into the game's ring, as LIBCD's handler leaves it: the frame's sectors contiguous (their headers
+// beside them, a frame that won't fit before the end leaving a wrap mark), status 2 on its first header when complete.
+// False: no room yet (the stream waits: no frame is ever dropped).
+bool ringSector(const uint8_t *user)
+{
+	const uint16_t *id = (const uint16_t *)user;
+	const uint32_t index = id[2], count = id[3];
+	const uint32_t ring = ramWord(stream.ring) & 0x1FFFFF, slots = ramWord(stream.ringSize);
+	if (id[0] != 0x0160 || count == 0 || count > slots || index >= count)
+		return true;
+	auto header = [&](uint32_t slot) { return (uint16_t *)(g_psx_ram + ring + slot * 0x20); };
+	if (index == 0)
+	{
+		uint32_t at = drive.ringWrite;
+		// (a frame may not end on the ring's last slot: StFreeRing would leave the game's read position past the ring)
+		if (at + count >= slots)
+		{
+			if (at < slots)
+			{
+				if (*header(at) > 1)
+					return false;
+				*header(at) = 1;
+			}
+			at = 0;
+		}
+		for (uint32_t i = 0; i < count; i++)
+			if (*header(at + i) > 1)
+				return false;
+		drive.ringWrite = at;
+	}
+	const uint32_t slot = drive.ringWrite + index;
+	if (slot >= slots)
+		return true;
+	std::memcpy(header(slot), user, 0x20);
+	std::memcpy(g_psx_ram + ring + slots * 0x20 + slot * 0x7E0, user + 0x20, 0x7E0);
+	*header(slot) = 3;	// in use, not ready
+	if (index + 1 == count)
+	{
+		*header(drive.ringWrite) = 2;	// the frame ready for StGetNext
+		ringFrames++;
+		drive.ringWrite += count;
+		if (drive.ringWrite >= slots)
+			drive.ringWrite = 0;
+	}
+	return true;
+}
+
+// ---- LIBDS ----
+int dsReturnOne(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = 1;
+	return 1;
+}
+int dsReturnZero(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = 0;
+	return 1;
+}
+uint32_t cdInitVol = 0;
+int dsInit(CPUState *cpu, uint32_t)
+{
+	if (cdInitVol != 0)
+	{
+		const uint32_t ra = cpu->gpr[31];
+		psx_dispatch_call(cpu, cdInitVol, ra);
+		cpu->gpr[31] = ra;
+	}
+	psx_native_cd_mix(0x80, 0, 0x80, 0);
+	cpu->gpr[2] = 1;
+	return 1;
+}
+int dsReset(CPUState *cpu, uint32_t)
+{
+	driveStop();
+	cpu->gpr[2] = 1;
+	return 1;
+}
+// DsPacket(mode, position, command, callback, count)
+int dsPacket(CPUState *cpu, uint32_t)
+{
+	drive.mode = (uint8_t)cpu->gpr[4];
+	if (cpu->gpr[5] != 0)
+		drive.loc = psx_disc_lba(cpu->gpr[5]);
+	driveCommand(cpu->gpr[6], 0, 0);
+	cpu->gpr[2] = 1;
+	return 1;
+}
+// DsCommand(command, parameters, callback, count)
+int dsCommand(CPUState *cpu, uint32_t)
+{
+	driveCommand(cpu->gpr[4] & 0xFF, cpu->gpr[5], 0);
+	cpu->gpr[2] = 1;
+	return 1;
+}
+// DsControl, DsControlB, DsControlF(command, parameters, result)
+int dsControl(CPUState *cpu, uint32_t)
+{
+	driveCommand(cpu->gpr[4] & 0xFF, cpu->gpr[5], cpu->gpr[6]);
+	cpu->gpr[2] = 1;
+	return 1;
+}
+int dsMix(CPUState *cpu, uint32_t)
+{
+	const uint32_t v = cpu->gpr[4];
+	psx_native_cd_mix(psx_mod_read_byte(v), psx_mod_read_byte(v + 1), psx_mod_read_byte(v + 2), psx_mod_read_byte(v + 3));
+	cpu->gpr[2] = 1;
+	return 1;
+}
+int dsStatus(CPUState *cpu, uint32_t)
+{
+	// 0x20 reading, 0x80 playing, 0x40 seeking (never), 0x02 the motor on
+	cpu->gpr[2] = drive.streaming ? (drive.audioTrack ? 0x82 : 0x22) : 0x02;
+	return 1;
+}
+int dsSync(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = 2;	// complete
+	return 1;
+}
+int dsReady(CPUState *cpu, uint32_t)
+{
+	// 4: an audio track's end; otherwise nothing new
+	cpu->gpr[2] = drive.trackEnded ? 4 : 0;
+	drive.trackEnded = false;
+	return 1;
+}
+int dsSyncCallback(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = drive.syncCallback, drive.syncCallback = cpu->gpr[4];
+	return 1;
+}
+int dsReadyCallback(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = drive.readyCallback, drive.readyCallback = cpu->gpr[4];
+	return 1;
+}
+int dsDataCallback(CPUState *cpu, uint32_t)
+{
+	cpu->gpr[2] = drive.dataCallback, drive.dataCallback = cpu->gpr[4];
+	return 1;
+}
+// DsRead2(position, mode): bit 8, a movie: its sectors into StSetRing's ring
+int dsRead2(CPUState *cpu, uint32_t)
+{
+	deadstation::libs::ramDump();
+	drive.mode = (uint8_t)cpu->gpr[5];
+	driveRead(psx_disc_lba(cpu->gpr[4]), (cpu->gpr[5] & 0x100) != 0);
+	cpu->gpr[2] = 1;
+	return 1;
+}
+// DsGetToc(table): [0] the disc's end, [t] track t's start, as minute, second, 0, 0
+int dsGetToc(CPUState *cpu, uint32_t)
+{
+	const uint32_t table = cpu->gpr[4];
+	const int tracks = psx_native_track_count();
+	psx_disc_loc(psx_native_disc_sectors(), table);
+	for (int t = 1; t <= tracks; t++)
+		psx_disc_loc(psx_native_track_start(t), table + 4u * (uint32_t)t);
+	cpu->gpr[2] = (uint32_t)tracks;
+	return 1;
+}
+// DsSearchFile(CdlFILE *, name): position (BCD), size, the name
+int dsSearchFile(CPUState *cpu, uint32_t)
+{
+	char path[64] = {};
+	for (uint32_t i = 0; i < sizeof(path) - 1; i++)
+		if ((path[i] = (char)psx_mod_read_byte(cpu->gpr[5] + i)) == 0)
+			break;
+	const uint32_t file = cpu->gpr[4];
+	uint32_t lba = 0, size = 0;
+	if (!psx_disc_find(path, lba, size))
+	{
+		std::fprintf(stderr, "recomp disc: no file %s in the disc image\n", path);
+		cpu->gpr[2] = 0;
+		return 1;
+	}
+	psx_mod_write_word(file, 0);
+	psx_disc_loc(lba, file);
+	psx_mod_write_word(file + 4, size);
+	const char *base = std::strrchr(path, '\\');
+	base = base != nullptr ? base + 1 : path;
+	for (uint32_t i = 0; i < 16; i++)
+		psx_mod_write_byte(file + 8 + i, i < std::strlen(base) ? (uint8_t)base[i] : 0);
+	std::fprintf(stderr, "recomp disc: %s at sector %u, %u bytes\n", path, lba, size);
+	cpu->gpr[2] = file;
+	return 1;
+}
+// StGetNext with no frame ready: the movie's loop would spin until the blank that brings the next (its own body then runs
+// and answers "not ready"), so guest time goes to that blank
+int stGetNext(CPUState *, uint32_t)
+{
+	if (!drive.ring)
+		return 0;
+	const uint32_t ring = ramWord(stream.ring) & 0x1FFFFF;
+	const uint32_t slot = ramWord(stream.readSlot);
+	uint16_t status = *(const uint16_t *)(g_psx_ram + ring + slot * 0x20);
+	if (status == 1)
+		status = *(const uint16_t *)(g_psx_ram + ring);
+	if (status != 2)
+		deadstation_to_blank();
+	return 0;
+}
+}
+
+uint32_t psx_disc_lba(uint32_t at)
+{
+	const uint32_t m = psx_mod_read_byte(at), s = psx_mod_read_byte(at + 1), f = psx_mod_read_byte(at + 2);
+	const uint32_t lba = (fromBcd((uint8_t)m) * 60u + fromBcd((uint8_t)s)) * 75u + fromBcd((uint8_t)f);
+	return lba >= 150 ? lba - 150 : 0;
+}
+void psx_disc_loc(uint32_t lba, uint32_t at)
+{
+	const uint32_t t = lba + 150, m = t / 4500, s = t / 75 % 60, f = t % 75;
+	psx_mod_write_byte(at, (uint8_t)(m / 10 * 16 + m % 10));
+	psx_mod_write_byte(at + 1, (uint8_t)(s / 10 * 16 + s % 10));
+	psx_mod_write_byte(at + 2, (uint8_t)(f / 10 * 16 + f % 10));
+}
+
+bool psx_disc_find(const char *path, uint32_t& lba, uint32_t& size)
+{
+	uint8_t sector[2048];
+	std::lock_guard<std::mutex> hold(isoLock);
+	if (!psx_cdrom_read_user_sector(16, sector))
+		return false;
+	auto le32 = [](const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
+	uint32_t dir = le32(sector + 156 + 2), dirSize = le32(sector + 156 + 10);
+	for (const char *part = path; *part != 0;)
+	{
+		while (*part == '\\')
+			part++;
+		const char *partEnd = part;
+		while (*partEnd != 0 && *partEnd != '\\')
+			partEnd++;
+		const size_t length = (size_t)(partEnd - part);
+		if (length == 0)
+			break;
+		bool found = false;
+		for (uint32_t done = 0; done < dirSize && !found; done += 2048, dir++)
+		{
+			if (!psx_cdrom_read_user_sector(dir, sector))
+				return false;
+			for (uint32_t o = 0; o < 2048 && sector[o] != 0; o += sector[o])
+				if (sector[o + 32] == length && std::memcmp(sector + o + 33, part, length) == 0)
+				{
+					lba = le32(sector + o + 2), size = le32(sector + o + 10);
+					found = true;
+					break;
+				}
+		}
+		if (!found)
+			return false;
+		dir = lba, dirSize = size;
+		part = partEnd;
+	}
+	return true;
+}
+
+void psx_disc_reads(const PsxDiscRead *reads, int count, void (*done)(uint32_t bytes))
+{
+	readJobs.clear();
+	readJobs.resize((size_t)std::max(count, 0));
+	for (int i = 0; i < count; i++)
+		readJobs[(size_t)i].read = reads[i];
+	readsDone = done;
+	readsWaiting = true;
+	startThread();
+	std::lock_guard<std::mutex> hold(discLock);
+	readsRead = false;
+	readsQueued = true;
+	discWake.notify_one();
+}
+
+bool psx_disc_reads_busy()
+{
+	if (readsWaiting && readsRead.load())
+		readsFinish();
+	return readsWaiting;
+}
+
+namespace deadstation::libs
+{
+bool discInstalled = false;
+
+void installDisc(const char *id, const PsxSdkAddresses& a)
+{
+	stream = a.stream;
+	position = a.streamPosition;
+	cdInitVol = a.ds.cdInitVol;
+	const auto filter = [id](uint32_t at, PSXModFunctionFilterCallback f) {
+		if (at != 0)
+			psx_mod_register_function_filter_plugin(id, at, f);
+	};
+	const PsxLibdsAddresses& ds = a.ds;
+	filter(ds.init, dsInit);
+	filter(ds.reset, dsReset);
+	filter(ds.close, dsReset);
+	filter(ds.command, dsCommand);
+	filter(ds.packet, dsPacket);
+	filter(ds.sync, dsSync);
+	filter(ds.dataSync, dsSync);
+	filter(ds.ready, dsReady);
+	for (uint32_t f : { ds.flush, ds.systemStatus, ds.getSector, ds.getSector2, ds.startReadySystem, ds.endReadySystem, ds.readySystemMode })
+		filter(f, dsReturnOne);
+	for (uint32_t f : { ds.queueLen, ds.shellOpen })
+		filter(f, dsReturnZero);
+	filter(ds.status, dsStatus);
+	filter(ds.mix, dsMix);
+	for (uint32_t f : { ds.controlF, ds.control, ds.controlB })
+		filter(f, dsControl);
+	filter(ds.getToc, dsGetToc);
+	filter(ds.read2, dsRead2);
+	filter(ds.searchFile, dsSearchFile);
+	filter(ds.syncCallback, dsSyncCallback);
+	filter(ds.readyCallback, dsReadyCallback);
+	filter(ds.dataCallback, dsDataCallback);
+	filter(a.stream.getNext, stGetNext);
+	discInstalled = true;
+}
+
+// each vertical blank: a batch read's data into RAM, and the sectors the drive would have reached
+void discBlank()
+{
+	static unsigned blanks = 0;
+	if (discInstalled && ++blanks % 600 == 0)
+		std::fprintf(stderr, "recomp disc: so far %u XA sectors, %u audio track sectors, %u movie frames\n", xaSectors, audioSectors, ringFrames);
+	if (readsWaiting && readsRead.load())
+		readsFinish();
+	if (!drive.streaming)
+		return;
+	// (as fast as the CD's sound is being played: sound doesn't go by frames. A console's 75 sectors a second at a 60 Hz blank)
+	drive.budget = std::min(drive.budget + (drive.audioTrack ? 1.25f : (drive.mode & 0x80) ? 2.5f : 1.25f) * (float)spu_cd_pace(), 16.f);
+	discWake.notify_one();
+	while (drive.budget >= 1.f && drive.streaming)
+	{
+		if (drive.audioTrack && drive.lba >= drive.trackEnd)
+		{
+			drive.streaming = false, drive.trackEnded = true;
+			return;
+		}
+		// an earlier stream's sectors out first: a full queue of them would stop the disc thread reading this one's
+		uint32_t head = queueHead.load();
+		const uint32_t tail = queueTail.load();
+		while (head != tail && sectorQueue[head % SectorQueue].generation != drive.generation)
+			queueHead = ++head;
+		// not read yet: the stream waits for the disc thread (nothing here waits)
+		if (workerGeneration.load() != drive.generation || workerNext.load() <= drive.lba)
+			return;
+		if (head != tail && sectorQueue[head % SectorQueue].lba == drive.lba)
+		{
+			const uint8_t *raw = sectorQueue[head % SectorQueue].raw;
+			if (drive.audioTrack)
+				psx_native_cdda_sector(raw), audioSectors++;
+			else if ((raw[0x12] & 0x04) != 0)
+			{
+				psx_native_xa_sector(raw);
+				xaSectors++;
+				if (!drive.ring && position != nullptr)
+					position(drive.lba);
+			}
+			else if (drive.ring && !ringSector(raw + 24))
+				return;	// the frame waits for room; the budget stays
+			queueHead = head + 1;
+		}
+		drive.lba++;
+		streamAt = drive.lba;
+		drive.budget -= 1.f;
+	}
+}
+}

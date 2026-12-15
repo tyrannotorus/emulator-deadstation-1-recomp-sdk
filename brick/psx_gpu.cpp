@@ -4,6 +4,7 @@
 // Primitives are batched into one render pass; uploads, copies, packs and readbacks end it. Frames are shown straight
 // from the scaled image. The CPU's copy of VRAM (PSXRecomp's) is written by uploads and refreshed on readbacks.
 #include "psx_gpu.h"
+#include "frame.h"
 #include "native_draw.h"
 
 extern "C" uint32_t psx_gpu_source_addr(void);	// patch 0028
@@ -4700,8 +4701,6 @@ void vk_renderer_shutdown(void)
 	else
 		rt::call([] { shutdownGpu(); });
 }
-
-int deadstation_no_present = 0;
 
 int vk_renderer_present_vram(int dx, int dy, int w, int h, int, int)
 {

@@ -3,6 +3,7 @@
 // video here (PSXRecomp patch 0010), so that it never takes fb0. The runtime calls psx_host_present (patch 0007) with each
 // frame's active display rect, ARGB8888 rows.
 #include "device.h"
+#include "frame.h"
 #include "host_link.h"
 #include "log.h"
 #include "psx_gpu.h"
@@ -82,11 +83,6 @@ struct LogThread
 }
 
 extern "C" void psx_host_set_frame_period_ms(double period_ms);	// patch 0027
-// the panel's frame in milliseconds, once the screen's up (a module's plugin that keeps real time reads it)
-extern "C" { double deadstation_frame_period_ms = 1000.0 / 60.0; }
-
-// frames the game's own logic finished, counted by a module's plugin at the game's frame end (0: this module doesn't)
-extern "C" { uint32_t deadstation_game_frames = 0; }
 
 namespace
 {
