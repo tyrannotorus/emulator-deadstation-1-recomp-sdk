@@ -45,8 +45,13 @@ macro(deadstation_module)
     # the plugin, and the SDK's PlayStation libraries as host code and frame-loop services (brick/psx_sdk.h, frame.h)
     target_sources(psx-runtime PRIVATE ${_dsm_SOURCES} "${DEADSTATION_SDK}/brick/psx_sdk.cpp" "${DEADSTATION_SDK}/brick/psx_disc.cpp"
             "${DEADSTATION_SDK}/brick/frame.cpp")
-    # the handheld: the presenter, the panel, the GPU in Vulkan (brick/brick.cmake; nothing on another machine)
-    include("${DEADSTATION_SDK}/brick/brick.cmake")
+    # the handheld: the presenter, the panel, the GPU in Vulkan (brick/brick.cmake); a PC build: the port layer's calls as
+    # nothing (pc/port.cpp), the runtime's own picture
+    if(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
+        include("${DEADSTATION_SDK}/brick/brick.cmake")
+    else()
+        target_sources(psx-runtime PRIVATE "${DEADSTATION_SDK}/pc/port.cpp")
+    endif()
     if(_dsm_SHADERS AND COMMAND deadstation_module_shaders)
         list(POP_FRONT _dsm_SHADERS _dsm_shader_dir)
         if(NOT IS_ABSOLUTE "${_dsm_shader_dir}")

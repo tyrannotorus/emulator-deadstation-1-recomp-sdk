@@ -1,9 +1,6 @@
 # A recomp module's handheld build (aarch64): included by deadstation_module (module.cmake) after psxrecomp_add_game_runtime.
 # The Vulkan presenter shows the runtime's frames (host.cpp, patch 0007); no desktop OpenGL there
 # (gl_absent.c). DEADSTATION_VULKAN_INCLUDE: the folder with the Vulkan headers (tools/build-module.sh).
-if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-    return()
-endif()
 if(NOT DEADSTATION_VULKAN_INCLUDE OR NOT EXISTS "${DEADSTATION_VULKAN_INCLUDE}/vulkan/vulkan.hpp")
     message(FATAL_ERROR "DEADSTATION_VULKAN_INCLUDE: the folder with the Vulkan headers (vulkan/vulkan.hpp)")
 endif()

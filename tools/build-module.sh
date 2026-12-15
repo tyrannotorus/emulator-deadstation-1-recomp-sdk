@@ -42,12 +42,8 @@ $SBX "$R/psxrecomp-game" --config "$MODULE/game.toml" > build-brick/generate.log
 
 # the captured overlays, baked into native code (the bake checks the translator against a codegen hash a configure for this
 # machine writes)
-H="$MODULE/build-brick/host/module"
 if [ -f overlays/overlay_captures.json ]; then
-    $SBX cmake -S . -B "$H" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSX_DEBUG_TOOLS=ON -DPSX_RECOMP_UI=OFF \
-        -DPSX_NETPLAY=OFF -DPSX_REWIND=OFF -DPSX_ENABLE_VULKAN=OFF -DPSX_SDL3_FETCH=OFF -DPSX_ZLIB_FETCH=OFF \
-        -DPSXRECOMP_BIOS_STEMS=OpenBIOS > build-brick/host-module-configure.log
-    $SBX cmake --build "$H" --target psxrecomp_codegen_hash > /dev/null
+    "$SDK/tools/build-pc.sh" --hash
     $SBX python3 "$SDK/psxrecomp/tools/compile_overlays.py" --static --captures overlays/overlay_captures.json \
         --game-toml game.toml --recompiler "$R/psxrecomp-game" --runtime-include "$SDK/psxrecomp/runtime/include" \
         --out-dir generated --gcc "$(command -v gcc)" --cps > build-brick/overlays.log
