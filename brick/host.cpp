@@ -509,6 +509,14 @@ void hostFrameShown(int width, int height, bool newFrame)
 			out.close();
 			std::rename("/tmp/ds-shot.ppm.tmp", "/tmp/ds-shot.ppm");
 		}
+		// (and VRAM, DEADSTATION_VRAM_DUMP=FILE)
+		if (const char *vramFile = getenv("DEADSTATION_VRAM_DUMP"))
+		{
+			std::vector<uint16_t> vram;
+			psx_gpu_vram(vram);
+			std::ofstream dump(vramFile, std::ios::binary);
+			dump.write((const char *)vram.data(), (std::streamsize)(vram.size() * sizeof(uint16_t)));
+		}
 	}
 }
 

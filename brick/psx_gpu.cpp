@@ -4037,6 +4037,16 @@ void syncCpu()
 	readback(0, 0, VramW, VramH);
 }
 
+// all of VRAM read back, whatever the GPU drew (DEADSTATION_VRAM_DUMP)
+void vramDump(std::vector<uint16_t>& out)
+{
+	if (!g.ready || g.mirror == nullptr)
+		return;
+	g.cpuStale = true;
+	readback(0, 0, VramW, VramH);
+	out.assign(g.mirror, g.mirror + (size_t)VramW * VramH);
+}
+
 void restage()
 {
 	std::fill(std::begin(g.gpuNewer), std::end(g.gpuNewer), ~0ull);	// all of it given to the GPU at once below
@@ -4700,6 +4710,12 @@ void psx_gpu_release()
 }
 
 // ---- PSXRecomp's Vulkan entry points (gpu_vk_renderer.h), Deadstation's on the Brick ----
+
+// (from a frame's end, hostFrameShown: on the thread that draws, the render thread when there is one)
+void psx_gpu_vram(std::vector<uint16_t>& out)
+{
+	vramDump(out);
+}
 
 extern "C" {
 

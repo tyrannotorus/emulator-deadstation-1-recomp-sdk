@@ -2,9 +2,12 @@
 // (its gr_* table and vk_renderer_* entry points) on the presenter's device. VRAM is an image at the
 // module's scale; frames go to the screen straight from it.
 #pragma once
+
 #include "video.h"
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 // host.cpp: the presenter (initialised on first use; not ready if the screen failed), and each frame shown
 // (perf, the link to Deadstation, screenshots)
@@ -31,3 +34,6 @@ void psx_gpu_release();
 void psx_gpu_stop();
 // the render thread idle, everything handed to it done, until the module's thread gives it more
 void psx_gpu_idle();
+// DEADSTATION_VRAM_DUMP (a dev's tool): VRAM as the GPU has it (what scenes drew given to it first), 1024 x 512 words;
+// from a frame's end only (hostFrameShown), on the thread that draws
+void psx_gpu_vram(std::vector<uint16_t>& out);

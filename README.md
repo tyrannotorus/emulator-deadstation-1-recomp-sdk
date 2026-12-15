@@ -58,7 +58,8 @@ game's addresses, data, lights, moods, menus or fixes, and no word for one game'
 
 Every replacement has its switch, for comparisons: `DEADSTATION_SDK_OFF=name,...` leaves those as the game's (a module's own
 replacements go by `psx_sdk_off` too), and `DEADSTATION_SDK=emulated` leaves all of them. `DEADSTATION_CAPTURE=FILE` writes the
-code the game loads, every 5 s, for its overlays; `DEADSTATION_RAM_DUMP=FILE` the RAM; `PSX_AUDIO_CAPTURE=FILE` the speaker's
+code the game loads, every 5 s, for its overlays; `DEADSTATION_RAM_DUMP=FILE` the RAM; `DEADSTATION_VRAM_DUMP=FILE`
+VRAM as the GPU has it, with each picture SIGUSR2 takes; `PSX_AUDIO_CAPTURE=FILE` the speaker's
 blocks as it plays them (16-bit stereo at the rate the log gives as the sound opens).
 
 ## What a module brings
