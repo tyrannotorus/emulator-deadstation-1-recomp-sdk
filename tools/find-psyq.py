@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Find the PsyQ library functions the SDK replaces (brick/psx_sdk.h) in a PlayStation EXE, by masked byte signatures.
 
-    sdk/tools/find-psyq.py disc/SLUS_123.45                   # a PsxSdkAddresses for the plugin, or what wasn't found
+    sdk/tools/find-psyq.py disc/SLUS_123.45                   # a PsxSdkAddresses for the plugin, and what wasn't found
+    sdk/tools/find-psyq.py disc/SLUS_123.45 --entries         # game.toml's mod_function_entry_funcs for those functions
     sdk/tools/find-psyq.py disc/SLUS_123.45 --expect FILE     # check against known addresses (FILE: name = 0x... lines)
     sdk/tools/find-psyq.py learn disc/SLUS_123.45 FILE        # add signatures from a game whose addresses are known
 
@@ -12,7 +13,8 @@ between it and its target). A data address the SDK needs (VSync's counter, a
 table, StSetRing's variables) is learned the same way from the code around one place that builds it, and read from the
 lui and its low half there. Each signature belongs to a library version (tools/psyq/signatures.json); one that matches
 twice is reported, never guessed. A function a game's libraries don't match
-(another version, a library patched) is listed by hand, as before this tool: say so in the plugin.
+(another version, a library patched) is listed by hand, as before this tool: say so in the plugin. A library found in part
+(LIBPAD, LIBDS) is said so: the game's own functions left would share a state with native ones.
 """
 import json
 import re
@@ -25,7 +27,8 @@ WINDOW = 16                 # words, at least; grown by 8 to MOST until unique
 MOST = 128
 BEFORE = 6                  # words before a data address's lui in its signature
 
-# brick/psx_sdk.h's fields, in its order: (field, kind) where kind is "code" or "data"
+# brick/psx_sdk.h's fields, in its order: (field, kind) where kind is "code" (a function the SDK replaces: a hooked entry),
+# "call" (one the SDK calls) or "data"
 FIELDS = [
     ("drawOTag", "code"), ("loadImage", "code"), ("moveImage", "code"), ("gpuSize", "data"),
     ("vsyncWait", "code"), ("vsyncCounter", "data"), ("vsync", "code"),
@@ -39,12 +42,15 @@ FIELDS = [
     ("ds.getSector2", "code"), ("ds.controlF", "code"), ("ds.control", "code"), ("ds.controlB", "code"),
     ("ds.getToc", "code"), ("ds.read2", "code"), ("ds.searchFile", "code"), ("ds.startReadySystem", "code"),
     ("ds.endReadySystem", "code"), ("ds.readySystemMode", "code"), ("ds.syncCallback", "code"),
-    ("ds.readyCallback", "code"), ("ds.dataCallback", "code"), ("ds.cdInitVol", "code"),
+    ("ds.readyCallback", "code"), ("ds.dataCallback", "code"), ("ds.cdInitVol", "call"),
     ("stream.ring", "data"), ("stream.ringSize", "data"), ("stream.getNext", "code"), ("stream.readSlot", "data"),
     ("gte.mulMatrix0", "code"), ("gte.squareRoot0", "code"), ("gte.squareRootTable", "data"),
     ("gte.vectorNormal", "code"), ("gte.vectorNormalS", "code"), ("gte.inverseRootTable", "data"),
 ]
 KIND = dict(FIELDS)
+# what psx_sdk_install replaces a function with only given this data
+NEEDS = {"vsyncWait": "vsyncCounter", "vsync": "vsyncCounter", "gte.squareRoot0": "gte.squareRootTable",
+         "gte.vectorNormal": "gte.inverseRootTable", "gte.vectorNormalS": "gte.inverseRootTable"}
 
 
 class Exe:
@@ -161,7 +167,7 @@ def learn(exe_path, known_path):
     sigs = json.loads(SIGNATURES.read_text()) if SIGNATURES.exists() else []
     learned = []
     for name, addr in known.items():
-        if KIND[name] == "code":
+        if KIND[name] != "data":
             pat, extra = unique(exe, exe.index(addr)), {}
         else:
             pat = None
@@ -205,15 +211,35 @@ def find(exe_path):
     return found, notes
 
 
+def wrapped(text, indent="\t\t// "):
+    lines, line = [], ""
+    for word in text.split(" "):
+        if line and len(line) + 1 + len(word) > 110:
+            lines.append(indent + line)
+            line = word
+        else:
+            line = f"{line} {word}" if line else word
+    return "\n".join(lines + [indent + line])
+
+
 def main():
     args = sys.argv[1:]
     if len(args) == 3 and args[0] == "learn":
         return learn(args[1], args[2])
-    if len(args) not in (1, 3) or (len(args) == 3 and args[1] != "--expect"):
+    if not (len(args) == 1 or (len(args) == 2 and args[1] == "--entries") or (len(args) == 3 and args[1] == "--expect")):
         raise SystemExit(__doc__)
     found, notes = find(args[0])
+    if len(args) != 3:
+        for name, data in NEEDS.items():
+            if name in found and data not in found:
+                notes.append(f"{name} found, its {data} not: left out")
+                del found[name]
+    if len(args) == 2:
+        entries = [f'"0x{found[n][0]:08X}"' for n, kind in FIELDS if kind == "code" and n in found]
+        print(wrapped(f"mod_function_entry_funcs = [{', '.join(entries)}]", indent="").replace("\n", "\n    "))
+        return 0
     for note in notes:
-        print(f"// find-psyq: {note}")
+        print(wrapped(f"find-psyq: {note}"))
     if len(args) == 3:
         known, bad = read_known(args[2]), 0
         for name, addr in known.items():
@@ -230,9 +256,16 @@ def main():
     for name, _ in FIELDS:
         if name in found:
             print(f"\t\tsdk.{name} = 0x{found[name][0]:08X};")
+    for group, library in (("pad.", "LIBPAD"), ("ds.", "LIBDS")):
+        names = [n for n, _ in FIELDS if n.startswith(group)]
+        have = [n for n in names if n in found]
+        if have and len(have) < len(names):
+            print(wrapped(f"{library} in part: {', '.join(n for n in names if n not in found)} not found. Each found is native, the"
+                          f" rest the game's, sharing the drive's or the pads' state: find the rest by hand, or leave {library} as"
+                          f" the game's (its lines out)."))
     missing = [n for n, _ in FIELDS if n not in found]
     if missing:
-        print(f"\t\t// not found (another library version, or not linked): {', '.join(missing)}")
+        print(wrapped(f"not found (another library version, or not linked): {', '.join(missing)}"))
     return 0
 
 

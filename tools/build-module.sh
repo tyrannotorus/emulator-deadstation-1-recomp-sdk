@@ -19,15 +19,9 @@ TC=${TG5040_ROOT:-$PWD/build-brick/toolchain}
 SBX="$SDK/tools/sbx"
 JOBS=$(nproc)
 
-"$SDK/tools/prepare-psxrecomp.sh" > /dev/null
-
 # the translator (and libchdr), for this machine
-mkdir -p build-brick
+"$SDK/tools/translator.sh"
 R="$MODULE/build-brick/host/recompiler"
-if [ ! -x "$R/psxrecomp-game" ]; then
-    $SBX cmake -S "$SDK/psxrecomp/recompiler" -B "$R" -G Ninja -DCMAKE_BUILD_TYPE=Release -DPSXRECOMP_ENABLE_CHD=ON > build-brick/host-configure.log
-fi
-$SBX cmake --build "$R" -j"$JOBS" > build-brick/host-build.log
 
 # the disc, staged from the CHD (cue + bins), and its boot EXE
 CUE=$(sed -n 's/^disc = "\(.*\)"$/\1/p' game.toml)

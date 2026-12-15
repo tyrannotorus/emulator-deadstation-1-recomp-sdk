@@ -7,9 +7,9 @@
 #
 # EXE: the boot file's name (generated/<EXE>_dispatch.c and _full_*.c: the game's C, from the builder's own disc);
 # TITLE: the window's, which names the executable (module.cfg's exec: its letters and digits, the rest _); PLAYERS: the
-# pads it takes; SOURCES: its plugin. On the handheld's build only, its own drawing: SHADERS DIR FILE... (each file in DIR
-# into <file_name_with_underscores>.h, a uint32_t array of that name) and VULKAN_SOURCES FILE... (code built with the Vulkan
-# headers: a layer, deadstation_module_layer). Its overlays, captured (overlays/), are baked into generated/overlays_static.c
+# pads it takes; SOURCES: its plugin. Its own drawing: SHADERS DIR FILE... (each file in DIR into
+# <file_name_with_underscores>.h, a uint32_t array of that name) and, on the handheld's build only, VULKAN_SOURCES FILE...
+# (code built with the Vulkan headers: a layer, deadstation_module_layer). Its overlays, captured (overlays/), are baked into generated/overlays_static.c
 # by tools/build-module.sh; its package (mods/preloaded) turns its plugin on.
 set(PSXRECOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/psxrecomp" CACHE PATH "Path to psxrecomp")
 if(NOT EXISTS "${PSXRECOMP_ROOT}/runtime/runtime.cmake")
