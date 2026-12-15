@@ -4,8 +4,8 @@
 // finds them) and calls psx_sdk_install from its plugin. A zero address leaves that function as the game's.
 //
 // DEADSTATION_SDK=emulated: none of them replaced. DEADSTATION_SDK_OFF=name,...: those left as the game's, for comparisons:
-// drawotag, loadimage, moveimage, vsync (VSync's wait), vsyncquery (VSync(-1)), pad (LIBPAD), disc (LIBDS and the
-// stream), gtemath (LIBGTE).
+// drawotag, loadimage, moveimage, vsync (VSync's wait), vsyncquery (VSync(-1)), pad (LIBPAD), disc (LIBCD, LIBDS and
+// the stream), gtemath (LIBGTE).
 #pragma once
 #include <cstdint>
 
@@ -20,7 +20,20 @@ struct PsxLibdsAddresses
 	uint32_t controlF = 0, control = 0, controlB = 0, getToc = 0, read2 = 0, searchFile = 0;
 	uint32_t startReadySystem = 0, endReadySystem = 0, readySystemMode = 0;
 	uint32_t syncCallback = 0, readyCallback = 0, dataCallback = 0;
-	uint32_t cdInitVol = 0;		// LIBCD's CdInitVol, which DsInit runs (the SPU's CD volume, CD audio on)
+};
+
+// LIBCD (PsyQ's drive as commands and callbacks), each function's entry: the same host drive as LIBDS's, every command
+// complete as it's given. CdRead's sectors come from the disc thread in a batch, CdReadSync counting them until they're
+// in RAM; a stream's data sectors (CdlReadS, CdlReadN) go to the game's CdReadyCallback as the drive's interrupt gave
+// them (CdlDataReady, CdGetSector taking each), run from LIBETC's vertical blank interrupt (PsxSdkAddresses's
+// vsyncInterrupt): the drive's interrupts of a blank all at once, where an interrupt's code runs. CdRead2 with
+// CdlModeStream: a movie's sectors into StSetRing's ring (PsxStreamAddresses), as with LIBDS.
+struct PsxLibcdAddresses
+{
+	uint32_t init = 0, reset = 0, flush = 0, sync = 0, lastCom = 0, diskReady = 0, readyCallback = 0;
+	uint32_t control = 0, controlF = 0, controlB = 0, mix = 0, getSector = 0, searchFile = 0, read = 0, readSync = 0;
+	uint32_t read2 = 0;
+	uint32_t initVol = 0;		// CD_initvol, which CdInit and DsInit run: the SPU's CD volume, CD audio on (called, not replaced)
 };
 
 // LIBCD's streaming (StSetRing, StGetNext): where a movie's sectors go
@@ -33,7 +46,8 @@ struct PsxStreamAddresses
 
 // LIBPAD (PsyQ 4.x, PadInitDirect's): no serial port. PadInitDirect keeps the game's two buffers, PadStartCom installs
 // nothing, and each vertical blank they're written as LIBPAD leaves them (psx_pad_reply), the second port's as no pad; the
-// queries answer for that pad.
+// queries answer for that pad. The first is a DualShock in analog mode (0x73, its sticks) while the runtime's pad is (an
+// H700's sticks, L1 + R1 + Select), else digital (0x41): the player switches the mode, never the game.
 struct PsxLibpadAddresses
 {
 	uint32_t initDirect = 0, startCom = 0, startComMain = 0, stopCom = 0, stopComMain = 0, getState = 0, infoMode = 0;
@@ -60,8 +74,10 @@ struct PsxSdkAddresses
 	uint32_t vsyncWait = 0;
 	uint32_t vsyncCounter = 0;
 	uint32_t vsync = 0;
+	uint32_t vsyncInterrupt = 0;	// its handler of the blank's interrupt (it counts the blank, then runs VSyncCallback's functions)
 	PsxLibpadAddresses pad;
 	PsxLibdsAddresses ds;
+	PsxLibcdAddresses cd;
 	PsxStreamAddresses stream;
 	PsxLibgteAddresses gte;
 	void (*beforeDrawOTag)() = nullptr;	// told as the game draws an ordering table

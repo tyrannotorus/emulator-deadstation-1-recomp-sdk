@@ -14,7 +14,9 @@ table, StSetRing's variables) is learned the same way from the code around one p
 lui and its low half there. Each signature belongs to a library version (tools/psyq/signatures.json); one that matches
 twice is reported, never guessed. A function a game's libraries don't match
 (another version, a library patched) is listed by hand, as before this tool: say so in the plugin. A library found in part
-(LIBPAD, LIBDS) is said so: the game's own functions left would share a state with native ones.
+(LIBPAD, LIBDS, LIBCD) is said so: the game's own functions left would share a state with native ones; one found less
+than half is taken as not linked, its matches look-alikes (a small function's words can be another's). A function may
+have a signature from each game it was learned from.
 """
 import json
 import re
@@ -31,7 +33,7 @@ BEFORE = 6                  # words before a data address's lui in its signature
 # "call" (one the SDK calls) or "data"
 FIELDS = [
     ("drawOTag", "code"), ("loadImage", "code"), ("moveImage", "code"), ("gpuSize", "data"),
-    ("vsyncWait", "code"), ("vsyncCounter", "data"), ("vsync", "code"),
+    ("vsyncWait", "code"), ("vsyncCounter", "data"), ("vsync", "code"), ("vsyncInterrupt", "code"),
     ("pad.initDirect", "code"), ("pad.startCom", "code"), ("pad.startComMain", "code"), ("pad.stopCom", "code"),
     ("pad.stopComMain", "code"), ("pad.getState", "code"), ("pad.infoMode", "code"), ("pad.infoAct", "code"),
     ("pad.infoComb", "code"), ("pad.setActAlign", "code"), ("pad.setMainMode", "code"), ("pad.setAct", "code"),
@@ -42,15 +44,22 @@ FIELDS = [
     ("ds.getSector2", "code"), ("ds.controlF", "code"), ("ds.control", "code"), ("ds.controlB", "code"),
     ("ds.getToc", "code"), ("ds.read2", "code"), ("ds.searchFile", "code"), ("ds.startReadySystem", "code"),
     ("ds.endReadySystem", "code"), ("ds.readySystemMode", "code"), ("ds.syncCallback", "code"),
-    ("ds.readyCallback", "code"), ("ds.dataCallback", "code"), ("ds.cdInitVol", "call"),
+    ("ds.readyCallback", "code"), ("ds.dataCallback", "code"),
+    ("cd.init", "code"), ("cd.reset", "code"), ("cd.flush", "code"), ("cd.sync", "code"), ("cd.lastCom", "code"),
+    ("cd.diskReady", "code"), ("cd.readyCallback", "code"), ("cd.control", "code"), ("cd.controlF", "code"),
+    ("cd.controlB", "code"), ("cd.mix", "code"), ("cd.getSector", "code"), ("cd.searchFile", "code"), ("cd.read", "code"),
+    ("cd.readSync", "code"), ("cd.read2", "code"), ("cd.initVol", "call"),
     ("stream.ring", "data"), ("stream.ringSize", "data"), ("stream.getNext", "code"), ("stream.readSlot", "data"),
     ("gte.mulMatrix0", "code"), ("gte.squareRoot0", "code"), ("gte.squareRootTable", "data"),
     ("gte.vectorNormal", "code"), ("gte.vectorNormalS", "code"), ("gte.inverseRootTable", "data"),
 ]
 KIND = dict(FIELDS)
 # what psx_sdk_install replaces a function with only given this data
-NEEDS = {"vsyncWait": "vsyncCounter", "vsync": "vsyncCounter", "gte.squareRoot0": "gte.squareRootTable",
-         "gte.vectorNormal": "gte.inverseRootTable", "gte.vectorNormalS": "gte.inverseRootTable"}
+NEEDS = {"vsyncWait": ("vsyncCounter",), "vsync": ("vsyncCounter",), "gte.squareRoot0": ("gte.squareRootTable",),
+         "gte.vectorNormal": ("gte.inverseRootTable",), "gte.vectorNormalS": ("gte.inverseRootTable",),
+         "stream.getNext": ("stream.ring", "stream.ringSize", "stream.readSlot")}
+# the libraries whose functions share a state (the pads', the drive's): found in part, the rest are the game's
+LIBRARIES = (("pad.", "LIBPAD"), ("ds.", "LIBDS"), ("cd.", "LIBCD"))
 
 
 class Exe:
@@ -167,6 +176,8 @@ def learn(exe_path, known_path):
     sigs = json.loads(SIGNATURES.read_text()) if SIGNATURES.exists() else []
     learned = []
     for name, addr in known.items():
+        if any(place(exe, s)[0] == addr for s in sigs if s["name"] == name):
+            continue        # found already (by another game's signature, of the same code)
         if KIND[name] != "data":
             pat, extra = unique(exe, exe.index(addr)), {}
         else:
@@ -183,31 +194,45 @@ def learn(exe_path, known_path):
         if pat is None:
             print(f"find-psyq: {name} (0x{addr:08X}): no unique signature, left out", file=sys.stderr)
             continue
-        sigs = [s for s in sigs if not (s["version"] == version and s["name"] == name)]
         sigs.append({"version": version, "name": name, **extra, "words": [f"{w:08X}/{m:08X}" for w, m in pat]})
         learned.append(name)
     order = [f for f, _ in FIELDS]
     SIGNATURES.parent.mkdir(exist_ok=True)
     SIGNATURES.write_text(json.dumps(sorted(sigs, key=lambda s: (s["version"], order.index(s["name"]))), indent=1) + "\n")
-    print(f"find-psyq: {len(learned)} signatures for version {version}")
+    print(f"find-psyq: {len(learned)} signatures learned for version {version}" + (f" ({', '.join(learned)})" if learned else ""))
+
+
+def place(exe, sig):
+    """what a signature finds in the EXE: (its address, or None, and how many places match)"""
+    pat = [tuple(int(x, 16) for x in p.split("/")) for p in sig["words"]]
+    hits = matches(exe, pat)
+    if len(hits) != 1:
+        return None, len(hits)
+    i = hits[0]
+    return (address_at(exe.words, i + sig["lui"], i + sig["low"]) if "lui" in sig else exe.base + 4 * i), 1
 
 
 def find(exe_path):
     exe = Exe(exe_path)
-    found, notes = {}, []
+    found, notes, ambiguous = {}, [], {}
     for sig in json.loads(SIGNATURES.read_text()):
-        pat = [tuple(int(x, 16) for x in p.split("/")) for p in sig["words"]]
-        hits = matches(exe, pat)
-        if len(hits) > 1:
-            notes.append(f"{sig['name']} ({sig['version']}): {len(hits)} matches, none taken")
-        if len(hits) != 1:
+        addr, count = place(exe, sig)
+        if count > 1:
+            ambiguous.setdefault(sig["name"], f"{sig['name']} ({sig['version']}): {count} matches, none taken")
+        if addr is None:
             continue
-        i = hits[0]
-        addr = address_at(exe.words, i + sig["lui"], i + sig["low"]) if "lui" in sig else exe.base + 4 * i
         prior = found.get(sig["name"])
         if prior and prior[0] != addr:
             notes.append(f"{sig['name']}: versions {prior[1]} and {sig['version']} disagree (0x{prior[0]:08X}, 0x{addr:08X})")
         found.setdefault(sig["name"], (addr, sig["version"]))
+    notes += [note for name, note in ambiguous.items() if name not in found]
+    for group, library in LIBRARIES:
+        code = [n for n, kind in FIELDS if n.startswith(group) and kind == "code"]
+        have = [n for n in code if n in found]
+        if have and 2 * len(have) < len(code):
+            notes.append(f"{library}: {', '.join(have)} alone of its {len(code)} found: look-alikes, {library} not linked")
+            for n in have:
+                del found[n]
     return found, notes
 
 
@@ -231,8 +256,9 @@ def main():
     found, notes = find(args[0])
     if len(args) != 3:
         for name, data in NEEDS.items():
-            if name in found and data not in found:
-                notes.append(f"{name} found, its {data} not: left out")
+            lacking = [d for d in data if d not in found]
+            if name in found and lacking:
+                notes.append(f"{name} found, its {', '.join(lacking)} not: left out")
                 del found[name]
     if len(args) == 2:
         entries = [f'"0x{found[n][0]:08X}"' for n, kind in FIELDS if kind == "code" and n in found]
@@ -256,8 +282,8 @@ def main():
     for name, _ in FIELDS:
         if name in found:
             print(f"\t\tsdk.{name} = 0x{found[name][0]:08X};")
-    for group, library in (("pad.", "LIBPAD"), ("ds.", "LIBDS")):
-        names = [n for n, _ in FIELDS if n.startswith(group)]
+    for group, library in LIBRARIES:
+        names = [n for n, kind in FIELDS if n.startswith(group) and kind == "code"]
         have = [n for n in names if n in found]
         if have and len(have) < len(names):
             print(wrapped(f"{library} in part: {', '.join(n for n in names if n not in found)} not found. Each found is native, the"

@@ -37,8 +37,8 @@ game's addresses, data, lights, moods, menus or fixes, and no word for one game'
   |---|---|---|
   | LIBGPU | `DrawOTag`, `LoadImage`, `MoveImage`: straight to the GPU, no DMA | `drawotag`, `loadimage`, `moveimage` |
   | LIBETC | `VSync`'s wait taken straight to the blank; `VSync(-1)` from the counter | `vsync`, `vsyncquery` |
-  | LIBPAD | PsyQ 4.x's `PadInitDirect` family: the pads written each blank, no serial port | `pad` |
-  | LIBDS, LIBCD's stream | file search, reads, XA audio into the SPU's CD input, a movie's sectors into `StSetRing`'s ring, on a disc thread | `disc` |
+  | LIBPAD | PsyQ 4.x's `PadInitDirect` family: the pads written each blank, no serial port; a DualShock in analog mode (its sticks) while the runtime's pad is, as the player switches it | `pad` |
+  | LIBCD, LIBDS, the stream | one host drive, every command complete as it's given, on a disc thread: file search, `CdRead`'s batch reads, XA audio into the SPU's CD input, a movie's sectors into `StSetRing`'s ring, a stream's data sectors to `CdReadyCallback` from LIBETC's vertical blank interrupt (`vsyncInterrupt`) | `disc` |
   | LIBGTE | `MulMatrix0`, `SquareRoot0`, `VectorNormal(S)`: the same integers without the GTE | `gtemath` |
 
   With them: batch reads from the disc image on the disc thread (`psx_disc_reads`), a pad's reply as the libraries leave it

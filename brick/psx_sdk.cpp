@@ -142,7 +142,7 @@ bool padsNative = false;
 void writePads()
 {
 	if (padBuffer[0] != 0)
-		psx_pad_reply(padBuffer[0], 0);
+		psx_pad_reply(padBuffer[0], 0, true);
 	if (padBuffer[1] != 0)
 		psx_pad_none(padBuffer[1]);
 }
@@ -169,8 +169,9 @@ int onPadGetState(CPUState *cpu, uint32_t)
 }
 int onPadInfoMode(CPUState *cpu, uint32_t)
 {
-	// InfoModeCurID (1): 4, a digital pad; the rest (extended ID, its offset, the ID table): 0
-	cpu->gpr[2] = (cpu->gpr[4] & 0xFF) == 0x00 && cpu->gpr[5] == 1 ? 4 : 0;
+	// InfoModeCurID (1): 4, a digital pad, or 7, a DualShock in analog mode (the runtime's, as psx_pad_reply writes it);
+	// the rest (extended ID, its offset, the ID table): 0, the mode the player's to switch, not the game
+	cpu->gpr[2] = (cpu->gpr[4] & 0xFF) == 0x00 && cpu->gpr[5] == 1 ? (sio_get_pad_analog(0) ? 7 : 4) : 0;
 	return 1;
 }
 
