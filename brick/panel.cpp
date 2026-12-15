@@ -772,17 +772,7 @@ void Panel::endPictures(After after)
 	if (borrow)
 	{
 		if (after == After::Stay)
-		{
-			// NextUI's page, shown again as Deadstation ends: the last picture there where the two modes are alike, else black
-			uint8_t *const to = mapped != nullptr ? mapped + (size_t)nativeLine * var.yoffset : nullptr;
-			if (to != nullptr && !sizeDiffers() && nativeLine == lineLength)
-				memmove(to, mapped + (size_t)lineLength * pictureRows[picturePage ^ 1], (size_t)nativeLine * var.yres);
-			else if (to != nullptr)
-				memset(to, 0, (size_t)nativeLine * var.yres);
-			if (to != nullptr)
-				__asm__ volatile("dsb st" ::: "memory");
-			return;
-		}
+			return;		// the last picture stays up, through the end (restoreMode)
 		// no picture shown: still NextUI's mode, Deadstation's with the next frame
 		if (pictureNeedsMode)
 			modeAtFrame = true;
@@ -792,18 +782,6 @@ void Panel::endPictures(After after)
 		if (after == After::LastFrame && page >= 0)
 			pan(page);
 		return;
-	}
-	if (after == After::Stay && pictureMode)
-	{
-		// the last picture into NextUI's page too, so that it stays up through the return to NextUI's
-		// mode and page as Deadstation ends
-		const uint32_t from = pictureRows[picturePage ^ 1];
-		const size_t bytes = (size_t)nativeLine * var.yres;
-		if (mapped != nullptr && from != var.yoffset)
-		{
-			memmove(mapped + (size_t)nativeLine * var.yoffset, mapped + (size_t)nativeLine * from, bytes);
-			__asm__ volatile("dsb st" ::: "memory");
-		}
 	}
 	if (after == After::Stay || !pictureMode)
 		return;
@@ -833,19 +811,47 @@ void Panel::frameMode(uint32_t page)
 
 void Panel::restoreMode()
 {
+	// NextUI's mode and page again, what the screen shows kept up until NextUI draws: one rule for every end, Deadstation's and
+	// a module's (and launch.sh's after a killed run, as far as a shell can: it only pans). A page within NextUI's two stays on
+	// the screen (Deadstation's menu, Quit chosen, where it is drawn in them); one past them, a frame or a picture in pages of
+	// ours, is copied into NextUI's page as found, or into its other where the one found overlaps the screen's rows (an RG SP's
+	// pages are 512 rows apart, NextUI's 480), and shown there. Where the screen's mode is not NextUI's size and lines (the
+	// Brick's smaller one), NextUI's page as found, untouched. Asked before NextUI's mode goes back, which pans to its page.
+	const uint32_t rows = var.yres;
+	const uint32_t nextUiRows = std::min(2 * rows, var.yres_virtual);
+	uint32_t row = var.yoffset;
+	fb_var_screeninfo now{};
+	fb_fix_screeninfo nowFix{};
+	if (ioctl(fd, FBIOGET_VSCREENINFO, &now) == 0 && ioctl(fd, FBIOGET_FSCREENINFO, &nowFix) == 0 && now.xres == var.xres
+			&& now.yres == rows && nowFix.line_length == nativeLine)
+	{
+		if (now.yoffset + rows <= nextUiRows)
+			row = now.yoffset;
+		else if (mapped != nullptr)
+		{
+			const size_t shown = (size_t)nativeLine * now.yoffset, bytes = (size_t)nativeLine * rows;
+			const auto overlaps = [&](uint32_t at) {
+				return (size_t)nativeLine * at < shown + bytes && shown < (size_t)nativeLine * at + bytes;
+			};
+			if (overlaps(row) && nextUiRows >= 2 * rows)
+				row = row == 0 ? rows : 0;
+			if (!overlaps(row) && shown + bytes <= mappedSize)
+			{
+				memcpy(mapped + (size_t)nativeLine * row, mapped + shown, bytes);
+				__asm__ volatile("dsb st" ::: "memory");
+			}
+			else
+				row = var.yoffset;
+		}
+	}
+	fb_var_screeninfo v = var;
+	v.yoffset = row;
 	if (sizeDiffers() || mode.yres_virtual != var.yres_virtual)
 	{
-		fb_var_screeninfo v = var;
-		ioctl(fd, FBIOPUT_VSCREENINFO, &v);
+		fb_var_screeninfo m = v;
+		ioctl(fd, FBIOPUT_VSCREENINFO, &m);
 		mode = var;
 	}
-	// NextUI's page again, unless one of NextUI's own two is on the screen on an H700: Deadstation's menu over the module
-	// (in those pages there), which stays up as the module ends under it, rather than the picture found at the start
-	fb_var_screeninfo v = var;
-	fb_var_screeninfo now {};
-	if (deadstation::device::h700() && ioctl(fd, FBIOGET_VSCREENINFO, &now) == 0 && now.yres == var.yres && now.yoffset < 2 * var.yres
-			&& now.yoffset + var.yres <= var.yres_virtual)
-		v.yoffset = now.yoffset;
 	ioctl(fd, FBIOPAN_DISPLAY, &v);
 }
 

@@ -57,7 +57,7 @@ public:
 	// CPU-drawn pictures (the menu, the start page) between frames, at the panel's native size: fb0 in
 	// NextUI's mode, two pages of their own after ours, written then shown in turn. endPictures restores
 	// Deadstation's mode with its last frame (LastFrame), or with the next one (NextFrame, LastFrame without
-	// one yet); Stay leaves the last picture up, in NextUI's page too (through Deadstation's end).
+	// one yet); Stay leaves the last picture up, through Deadstation's end (restoreMode keeps what the screen shows).
 	enum class After { LastFrame, NextFrame, Stay };
 	bool beginPictures(int& width, int& height);
 	void showPicture(const uint32_t *bgra);
