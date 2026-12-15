@@ -47,6 +47,8 @@ namespace
 PsxSdkAddresses sdk;
 
 uint16_t half(uint32_t a) { return psx_mod_read_half(a); }
+// the GTE's IR registers' saturation
+int32_t saturate16(int64_t v) { return v > 0x7FFF ? 0x7FFF : v < -0x8000 ? -0x8000 : (int32_t)v; }
 
 // the GPU free for a whole command from the host: no GPU DMA running (libgpu would queue the call behind it, in order)
 // and GP0 between commands. Otherwise the call stays the game's, which queues it.

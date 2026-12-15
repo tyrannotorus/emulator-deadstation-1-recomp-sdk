@@ -1,12 +1,13 @@
-// The Brick has no desktop OpenGL (PowerVR: GLES and Vulkan). PSXRecomp's OpenGL renderer (gpu_gl_renderer.c) is
-// linked in all the same; on the Brick the runtime draws with its software renderer and shows the frames
-// through Deadstation's Vulkan presenter, so none of these is ever called: each stops the program if it is.
+// A handheld has no desktop OpenGL (the Brick's PowerVR, an H700's Mali: GLES and Vulkan). PSXRecomp's OpenGL renderer
+// (gpu_gl_renderer.c) is linked in all the same; there the runtime draws with the SDK's Vulkan GPU (psx_gpu.cpp: Deadstation
+// asks for --renderer vulkan) and shows the frames through the presenter, so none of these is ever called: each stops the
+// program if it is.
 #include <stdio.h>
 #include <stdlib.h>
 
 static void absent(const char *name)
 {
-	fprintf(stderr, "deadstation: %s called, but the Brick has no OpenGL\\n", name);
+	fprintf(stderr, "deadstation: %s called, but this handheld has no OpenGL\\n", name);
 	abort();
 }
 

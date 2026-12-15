@@ -25,7 +25,7 @@ This SDK helps make a recomp. It holds nothing of any one game: a game's lights,
 shaders and code, and the SDK gives it the place to put them:
 
 - `deadstation_module_layer` (`brick/video.h`): a `VideoLayer` of its own, drawn with each frame over what the game drew.
-- `deadstation_world_shaders`, `deadstation_world_numbers` (`brick/replay.h`): its own shaders for a world mesh, and numbers for them each frame.
+- `deadstation_world_shaders`, `deadstation_world_numbers` (`brick/native_draw.h`): its own shaders for a world mesh, and numbers for them each frame.
 - `deadstation_module_shaders`, `deadstation_module_sources` (`brick/brick.cmake`): how its CMakeLists.txt builds them.
 
 ## Handhelds

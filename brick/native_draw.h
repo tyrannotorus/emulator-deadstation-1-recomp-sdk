@@ -6,6 +6,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 // The frame now going to the GPU is 3D whose traced depths are true (perspective-correct in the scene), or not (2D laid
 // out through the GTE: a select screen's portraits), its depths then only an order.
@@ -40,6 +41,19 @@ struct DeadstationGlow
 	float z[3];
 };
 extern "C" void deadstation_glows(const DeadstationGlow *glows, size_t count);
+// A soft spot of light for those: brightest at (x, y), nothing at its edge, halfWidth and halfHeight from it; round (8
+// triangles) from roundFrom across, smaller as 4 (its shape too small to be seen); at depth z
+inline void deadstation_glow_spot(std::vector<DeadstationGlow>& to, float x, float y, float halfWidth, float halfHeight, uint32_t rgb,
+		float z = 0.f, float roundFrom = 3.f)
+{
+	static constexpr float Round[9][2] = { { 1, 0 }, { 0.707f, 0.707f }, { 0, 1 }, { -0.707f, 0.707f }, { -1, 0 }, { -0.707f, -0.707f }, { 0, -1 }, { 0.707f, -0.707f }, { 1, 0 } };
+	const int step = halfWidth >= roundFrom ? 1 : 2;
+	for (int k = 0; k < 8; k += step)
+	{
+		const float *a = Round[k], *b = Round[k + step];
+		to.push_back({ { x, x + a[0] * halfWidth, x + b[0] * halfWidth }, { y, y + a[1] * halfHeight, y + b[1] * halfHeight }, { rgb, 0, 0 }, { z, z, z } });
+	}
+}
 // A shadow on what's drawn: each spot once (the stencil), tested against the depth. darken: what's there times 128 + the
 // polygons' colour, in 255ths, as the PlayStation's shadows halve it; else no colour at all, it only marks the stencil.
 extern "C" void deadstation_shadows(const DeadstationGlow *polygons, size_t count, int darken);

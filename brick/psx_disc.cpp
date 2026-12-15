@@ -56,6 +56,55 @@ namespace
 uint32_t fromBcd(uint8_t v) { return (v >> 4) * 10u + (v & 15u); }
 
 std::mutex isoLock;			// the image's reader: one caller at a time
+
+// an LBA into a CdlLOC (minute, second, sector in BCD) in guest memory
+void toMsf(uint32_t lba, uint32_t at)
+{
+	const uint32_t t = lba + 150, m = t / 4500, s = t / 75 % 60, f = t % 75;
+	psx_mod_write_byte(at, (uint8_t)(m / 10 * 16 + m % 10));
+	psx_mod_write_byte(at + 1, (uint8_t)(s / 10 * 16 + s % 10));
+	psx_mod_write_byte(at + 2, (uint8_t)(f / 10 * 16 + f % 10));
+}
+
+// a file's place in the image's ISO 9660 tree, by its path as a game gives it (\\DIR\\NAME.EXT;1)
+bool isoFind(const char *path, uint32_t& lba, uint32_t& size)
+{
+	uint8_t sector[2048];
+	std::lock_guard<std::mutex> hold(isoLock);
+	if (!psx_cdrom_read_user_sector(16, sector))
+		return false;
+	auto le32 = [](const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
+	uint32_t dir = le32(sector + 156 + 2), dirSize = le32(sector + 156 + 10);
+	for (const char *part = path; *part != 0;)
+	{
+		while (*part == '\\')
+			part++;
+		const char *partEnd = part;
+		while (*partEnd != 0 && *partEnd != '\\')
+			partEnd++;
+		const size_t length = (size_t)(partEnd - part);
+		if (length == 0)
+			break;
+		bool found = false;
+		for (uint32_t done = 0; done < dirSize && !found; done += 2048, dir++)
+		{
+			if (!psx_cdrom_read_user_sector(dir, sector))
+				return false;
+			for (uint32_t o = 0; o < 2048 && sector[o] != 0; o += sector[o])
+				if (sector[o + 32] == length && std::memcmp(sector + o + 33, part, length) == 0)
+				{
+					lba = le32(sector + o + 2), size = le32(sector + o + 10);
+					found = true;
+					break;
+				}
+		}
+		if (!found)
+			return false;
+		dir = lba, dirSize = size;
+		part = partEnd;
+	}
+	return true;
+}
 struct Sector
 {
 	uint32_t lba, generation;
@@ -287,7 +336,7 @@ void driveCommand(uint32_t command, uint32_t param, uint32_t result)
 		break;
 	case 0x10:	// GetlocL: the sector's header
 		if (result != 0)
-			psx_disc_loc(drive.lba, result);
+			toMsf(drive.lba, result);
 		break;
 	case 0x11:	// GetlocP: where the stream is
 		if (position != nullptr)
@@ -453,9 +502,9 @@ int dsGetToc(CPUState *cpu, uint32_t)
 {
 	const uint32_t table = cpu->gpr[4];
 	const int tracks = psx_native_track_count();
-	psx_disc_loc(psx_native_disc_sectors(), table);
+	toMsf(psx_native_disc_sectors(), table);
 	for (int t = 1; t <= tracks; t++)
-		psx_disc_loc(psx_native_track_start(t), table + 4u * (uint32_t)t);
+		toMsf(psx_native_track_start(t), table + 4u * (uint32_t)t);
 	cpu->gpr[2] = (uint32_t)tracks;
 	return 1;
 }
@@ -468,14 +517,14 @@ int dsSearchFile(CPUState *cpu, uint32_t)
 			break;
 	const uint32_t file = cpu->gpr[4];
 	uint32_t lba = 0, size = 0;
-	if (!psx_disc_find(path, lba, size))
+	if (!isoFind(path, lba, size))
 	{
 		std::fprintf(stderr, "recomp disc: no file %s in the disc image\n", path);
 		cpu->gpr[2] = 0;
 		return 1;
 	}
 	psx_mod_write_word(file, 0);
-	psx_disc_loc(lba, file);
+	toMsf(lba, file);
 	psx_mod_write_word(file + 4, size);
 	const char *base = std::strrchr(path, '\\');
 	base = base != nullptr ? base + 1 : path;
@@ -507,52 +556,6 @@ uint32_t psx_disc_lba(uint32_t at)
 	const uint32_t m = psx_mod_read_byte(at), s = psx_mod_read_byte(at + 1), f = psx_mod_read_byte(at + 2);
 	const uint32_t lba = (fromBcd((uint8_t)m) * 60u + fromBcd((uint8_t)s)) * 75u + fromBcd((uint8_t)f);
 	return lba >= 150 ? lba - 150 : 0;
-}
-void psx_disc_loc(uint32_t lba, uint32_t at)
-{
-	const uint32_t t = lba + 150, m = t / 4500, s = t / 75 % 60, f = t % 75;
-	psx_mod_write_byte(at, (uint8_t)(m / 10 * 16 + m % 10));
-	psx_mod_write_byte(at + 1, (uint8_t)(s / 10 * 16 + s % 10));
-	psx_mod_write_byte(at + 2, (uint8_t)(f / 10 * 16 + f % 10));
-}
-
-bool psx_disc_find(const char *path, uint32_t& lba, uint32_t& size)
-{
-	uint8_t sector[2048];
-	std::lock_guard<std::mutex> hold(isoLock);
-	if (!psx_cdrom_read_user_sector(16, sector))
-		return false;
-	auto le32 = [](const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; };
-	uint32_t dir = le32(sector + 156 + 2), dirSize = le32(sector + 156 + 10);
-	for (const char *part = path; *part != 0;)
-	{
-		while (*part == '\\')
-			part++;
-		const char *partEnd = part;
-		while (*partEnd != 0 && *partEnd != '\\')
-			partEnd++;
-		const size_t length = (size_t)(partEnd - part);
-		if (length == 0)
-			break;
-		bool found = false;
-		for (uint32_t done = 0; done < dirSize && !found; done += 2048, dir++)
-		{
-			if (!psx_cdrom_read_user_sector(dir, sector))
-				return false;
-			for (uint32_t o = 0; o < 2048 && sector[o] != 0; o += sector[o])
-				if (sector[o + 32] == length && std::memcmp(sector + o + 33, part, length) == 0)
-				{
-					lba = le32(sector + o + 2), size = le32(sector + o + 10);
-					found = true;
-					break;
-				}
-		}
-		if (!found)
-			return false;
-		dir = lba, dirSize = size;
-		part = partEnd;
-	}
-	return true;
 }
 
 void psx_disc_reads(const PsxDiscRead *reads, int count, void (*done)(uint32_t bytes))

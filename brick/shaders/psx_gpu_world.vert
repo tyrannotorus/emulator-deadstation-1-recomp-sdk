@@ -8,7 +8,7 @@ layout(push_constant) uniform World
 {
 	vec4 row[3];	// world to view
 	vec4 project;	// clip x = view x * x + view z * z, clip y = view y * y + view z * w
-	vec4 tint;		// the race's light
+	vec4 tint;		// a light over the whole scene (deadstation_tint)
 	vec4 fog;		// its colour, and the most of it there is
 	vec4 fogRange;	// x where it starts, y one over how far it goes
 } world;

@@ -179,7 +179,7 @@ struct State
 	std::vector<int> worldSlots;
 	bool takingForWorld = false;
 	std::vector<WorldPush> worldPushes;
-	// the texture cache (DEADSTATION_TEXCACHE=0: none). A page through a CLUT not in it is drawn from VRAM (psx_gpu_tex)
+	// the texture cache. A page through a CLUT not in it is drawn from VRAM (psx_gpu_tex)
 	// and its decode queued; the queue is decoded at the frame's end in one pass over the atlas (never between the
 	// frame's drawing passes). A slot is taken back only when unused for two frames (no thrashing), and is out of date
 	// once VRAM under its page or CLUT changes (each VRAM tile's slots, 128 bits).
@@ -215,7 +215,7 @@ struct State
 	// copies kept in the raw mirror too (MoveImage over undrawn VRAM: no pack needed after them)
 	Image rawCopy;
 	std::unordered_map<uint32_t, vk::UniquePipeline> pipelines;
-	// A pipeline compiled when first drawn stalls the render thread for 100 ms or more, in the middle of a fight. So they are
+	// A pipeline compiled when first drawn stalls the render thread for 100 ms or more, in the middle of play. So they are
 	// built ahead of use: on a thread of their own from the start (warmPipelines), from the list of what the module draws
 	// (pipelines.keys beside it, shipped with it and added to at each end), through the driver's cache kept on the card.
 	vk::UniquePipelineCache pipelineCache;
@@ -1016,7 +1016,7 @@ uint32_t stencilBits()
 
 // Its depth is reversed: 1 at the near limit, falling towards 0 far away, so the most compared as greater. Near / z in a 32-bit float keeps its precision at any distance; the
 // usual 1 - near / z puts all that's more than a few hundred off in the last thousandth below 1, where a float has no room, and where the interpolation's error is
-// wider than the gap between a road and the ground under it: distant surfaces taking turns in front, a flicker of the wrong one.
+// wider than the gap between a surface and the ground under it: distant surfaces taking turns in front, a flicker of the wrong one.
 constexpr float SceneNear = 16.f;
 inline float scenePerspectiveDepth(float z) { return z > SceneNear ? SceneNear / z : 1.f; }
 inline float sceneFlatDepth(float z) { return std::clamp(1.f - z * (1.f / 65536.f), 0.f, 1.f); }
@@ -1957,7 +1957,7 @@ void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16
 		{
 			const bool opaque = blend == 0 && !twoPasses;
 			// a true perspective depth (1 - near / z: linear on the screen, so triangles meet where they do in space), the
-			// view depth as clip w. DEADSTATION_SCENE_W=0: the depth linear in z, no perspective (affine, as the PlayStation)
+			// view depth as clip w. A scene not in perspective (deadstation_scene_perspective): the depth linear in z (affine, as the PlayStation)
 			for (int i = 0; i < 3; i++)
 			{
 				const float z = g.triDepth[i] - (opaque ? 0.f : 32.f);
@@ -4027,7 +4027,7 @@ void restage()
 
 
 // ---- the render thread ----
-// Every Vulkan call of the module's on a thread of its own (DEADSTATION_GPU_THREAD=0: all on the module's thread): the
+// Every Vulkan call of the module's on a thread of its own: the
 // backend's calls are recorded on the module's thread as commands (their arguments, a transfer's pixels) in a batch,
 // handed over with each frame (and at every MiB), and run in order on the render thread; a call that answers (a VRAM
 // read, the display in software) runs there while the module's thread waits. The module's thread is at most a frame

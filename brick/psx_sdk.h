@@ -9,7 +9,7 @@
 #pragma once
 #include <cstdint>
 
-// LIBDS (the drive as a queue of commands: Tekken 3's), each function's entry. None of them reaches the drive model, which
+// LIBDS (PsyQ's drive as a queue of commands), each function's entry. None of them reaches the drive model, which
 // stays idle: files are found in the disc image's ISO 9660 tree, a stream's sectors are read on a thread of their own and
 // delivered at the drive's speed each vertical blank, XA audio and audio tracks straight into the SPU's CD input, a movie's
 // sectors into StSetRing's ring (PsxStreamAddresses) as LIBCD's interrupt handler leaves them.
@@ -96,11 +96,8 @@ struct PsxDiscRead
 void psx_disc_reads(const PsxDiscRead *reads, int count, void (*done)(uint32_t bytes));
 // A batch under way; if its data are read, they go to RAM now (done called) and it's no longer
 bool psx_disc_reads_busy();
-// A file's place in the image's ISO 9660 tree, by its path as a game gives it (\DIR\NAME.EXT;1)
-bool psx_disc_find(const char *path, uint32_t& lba, uint32_t& size);
-// LBA from a CdlLOC (minute, second, sector in BCD) in guest memory, and back
+// An LBA from a CdlLOC (minute, second, sector in BCD) in guest memory
 uint32_t psx_disc_lba(uint32_t cdlLoc);
-void psx_disc_loc(uint32_t lba, uint32_t cdlLoc);
 
 // VRAM as the renderer holds it, 1024 x 512 of 16-bit pixels, or nullptr. To read, from the module's thread, what the game
 // uploaded and leaves alone (a sprite sheet, a CLUT): the render thread may still have the latest uploads to come.
