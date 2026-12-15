@@ -1,36 +1,15 @@
-// A module's in-between frames: a game that draws every second blank (30 frames a second) gets the blank between
-// from its last frame's own polygons, moved half a step on: on the render thread, no work for the game's thread, one more
-// scene pass for the GPU. The plugin says, per frame the game draws, where the camera and each moving object are; polygons
-// are tagged with their object as the display list reaches them (object 0: the world, moved by the camera's motion).
+// Native drawing for a module's plugin: what a game draws, handed to the GPU directly rather than as the PlayStation's
+// packets, at the picture's size (Panel::picture()) and in order with the game's own drawing (psx_gpu.cpp, on its render
+// thread). Polygons with their true depths, light added, shadows, flat polygons; a static world as a mesh kept on the GPU,
+// moved by its camera in a vertex shader; a sky; fog; a colour over what's drawn. A frame's corners are VRAM pixels (the
+// draw offset included); a world's are in its own units.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 
-namespace deadstation::replay
-{
-constexpr unsigned MaxObjects = 8;	// the world (0) and up to 7 moving objects
-struct Transform
-{
-	float r[9];		// object (or world) -> view: rotation (with the camera's scale)
-	float t[3];		// and translation
-	bool present;
-};
-struct Step	// view -> view
-{
-	float r[9], t[3];
-};
-struct Steps
-{
-	Step objects[MaxObjects];
-};
-struct Frame
-{
-	bool valid;
-	float ofx, ofy, h;		// the GTE's projection
-	float drawX, drawY;		// the draw offset: VRAM pixels = the game's screen + these
-	Transform objects[MaxObjects];
-};
-}
+// The frame now going to the GPU is 3D whose traced depths are true (perspective-correct in the scene), or not (2D laid
+// out through the GTE: a select screen's portraits), its depths then only an order.
+extern "C" void deadstation_scene_perspective(int on);
 
 // A plugin's polygons in bulk: one block to the render thread rather than three queued calls each. Corners in VRAM pixels
 // (the draw offset included) with their true depths; drawn as the GPU's shaded textured triangles with the current draw area.
@@ -52,8 +31,8 @@ extern "C" void deadstation_triangles(const DeadstationTriangle *triangles, size
 constexpr uint8_t DeadstationPainted = 0x81;
 
 // Light a plugin adds to the frame so far: untextured, in full colour, each corner its own 0xBBGGRR, added to what is
-// there. z: its true depth, behind what's nearer and moved with its object in an in-between frame (replay.h); 0 (or left out): none, over
-// everything, where it is. One block to the render thread and one draw there. Corners as above; a frame not in a scene draws none.
+// there. z: its true depth, behind what's nearer; 0 (or left out): none, over everything, where it is. One block to the
+// render thread and one draw there. Corners as above; a frame not in a scene draws none.
 struct DeadstationGlow
 {
 	float x[3], y[3];
@@ -61,30 +40,18 @@ struct DeadstationGlow
 	float z[3];
 };
 extern "C" void deadstation_glows(const DeadstationGlow *glows, size_t count);
-// A veil of fog: the same, not added but laid over at about a seventh of its colour, only over what is farther than its z; a veil stays put in
-// an in-between frame. A few, near to far, are fog with distance over everything that has a depth.
-extern "C" void deadstation_veil(const DeadstationGlow *glows, size_t count);
-// A shadow on what's drawn: each spot once (the stencil), tested against the depth. darken: blended half way to its colour, as the PlayStation's
-// shadows; else no colour at all, it only marks the stencil.
+// A shadow on what's drawn: each spot once (the stencil), tested against the depth. darken: what's there times 128 + the
+// polygons' colour, in 255ths, as the PlayStation's shadows halve it; else no colour at all, it only marks the stencil.
 extern "C" void deadstation_shadows(const DeadstationGlow *polygons, size_t count, int darken);
+// Polygons' depths alone, no colour: what's drawn after is tested against them (after DeadstationPainted ones)
 extern "C" void deadstation_depth_only(const DeadstationGlow *polygons, size_t count);
+// Flat polygons in their rgb, over what's there, no depth
+extern "C" void deadstation_flat(const DeadstationGlow *polygons, size_t count);
 
-// A colour over everything drawn from now on, red, green and blue in 256ths (a raw texture is treated as modulated by it): a race's light
-// (a module's plugin says where it starts and stops, so what's drawn over the world keeps its own colours). In order with what's drawn.
+// A colour over everything drawn from now on, red, green and blue in 256ths (a raw texture is treated as modulated by it): a
+// light over a whole scene, which the plugin turns on where it starts and back to 256, 256, 256 where it stops, so what's
+// drawn over the scene keeps its own colours. In order with what's drawn.
 extern "C" void deadstation_tint(int r, int g, int b);
-
-// The next vertical blank shows nothing new and isn't to be shown at all: a module catching up, a step of the game with no frame to give (its time still passes)
-extern "C" { extern int deadstation_no_present; }
-
-// the next display list's frame (nullptr: the next frames aren't to be replayed)
-extern "C" void deadstation_replay_frame(const deadstation::replay::Frame *frame);
-// Where each object really is at the blank between, for a game whose logic runs at every blank and draws every second: for the newest frame,
-// in place of half way to the next.
-extern "C" void deadstation_replay_steps(const deadstation::replay::Steps *steps);
-// the object the next polygons belong to
-extern "C" void deadstation_replay_object(int object);
-// frames in the last second made this way
-extern "C" unsigned deadstation_replay_take_count(void);
 
 // A world as a mesh: a game's static polygons, given once and kept in a buffer on the GPU in the world's own units, the camera moving them in a vertex shader. No polygon is projected
 // on the CPU, none dropped for crossing the camera (the GPU clips it), none sent again each frame. Each cell of the world's a run of it, for what's in view to be drawn.
@@ -106,10 +73,13 @@ struct DeadstationWorldCamera
 	float drawX, drawY;		// and the screen in VRAM
 };
 extern "C" void deadstation_world_load(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells);
-// The cells (ascending), the world's light the tint (deadstation_tint), in order with what's drawn
+// The cells (ascending), lit by the tint (deadstation_tint), in order with what's drawn.
 // parts: 1 what's solid, 2 what's cut out, near to far. The cells near to far. (Solid first and the sky next, for what's behind it to cost nothing; then what's cut out.)
 extern "C" void deadstation_world_draw(const DeadstationWorldCamera *camera, const uint16_t *cells, size_t count, int parts);
-// Where in VRAM (x, y, w, h, each) the game will load other texels during a race. Before the load: what's there now says nothing about what's cut out of them later.
+// Kinds of the mesh left out, by bit (0 solid, 1 cut out, 2 and 3 the same two-sided, 4 and 5 solid edges): a module measuring what each costs the GPU
+extern int deadstation_world_skip;
+// Where in VRAM (x, y, w, h, each) the game loads other texels while the mesh is drawn (an animated texture). Given before such a load: what's there
+// now says nothing about what's cut out of them later.
 extern "C" void deadstation_world_animated(const int16_t *rects, size_t count);
 // A module's own shaders for its world, for lighting it its own way: SPIR-V, given before the first frame (deadstation_module_start). They take what the SDK's take, and the same push constants
 // (shaders/psx_gpu_world.vert), with float numbers[DeadstationWorldNumbers] after them, whatever the module wants them to mean. vert: for all of the world's polygons, in place of the SDK's. solidVert,
@@ -134,7 +104,7 @@ extern "C" void deadstation_world_numbers(const float *solid, const float *other
 extern "C" void deadstation_world_sky_load(const DeadstationWorldTriangle *triangles, size_t count);
 extern "C" void deadstation_world_sky(const DeadstationWorldCamera *camera);
 // What moves or changes each frame, as quads in the world (two triangles: 0 1 2, 1 3 2), drawn with the camera the mesh is. semi: 0 solid, 1 + a blend mode, over what's drawn, none of its
-// depth written. Solid ones are lit by beams with the mesh.
+// depth written. Solid ones are drawn with the mesh's solid numbers and shaders (deadstation_world_numbers).
 struct DeadstationWorldQuad
 {
 	int16_t p[4][3];
@@ -147,8 +117,5 @@ struct DeadstationWorldQuad
 extern "C" void deadstation_world_quads(const DeadstationWorldCamera *camera, const DeadstationWorldQuad *quads, size_t count);
 // Fog on what's drawn from now on through the mesh and bulk polygons: amount = most * sqrt((z - near) / (far - near)). most 0: none.
 extern "C" void deadstation_fog(float nearZ, float farZ, float most, float r, float g, float b);
-extern int deadstation_world_skip;
 // What's about to be drawn covers the whole frame, so the last one in its place needn't be read in first: this colour, for whatever it leaves
 extern "C" void deadstation_scene_whole(float r, float g, float b);
-// Flat polygons in their rgb, over what's there, no depth
-extern "C" void deadstation_flat(const DeadstationGlow *polygons, size_t count);

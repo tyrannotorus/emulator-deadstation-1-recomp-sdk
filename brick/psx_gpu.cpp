@@ -4,7 +4,7 @@
 // Primitives are batched into one render pass; uploads, copies, packs and readbacks end it. Frames are shown straight
 // from the scaled image. The CPU's copy of VRAM (PSXRecomp's) is written by uploads and refreshed on readbacks.
 #include "psx_gpu.h"
-#include "replay.h"
+#include "native_draw.h"
 
 extern "C" uint32_t psx_gpu_source_addr(void);	// patch 0028
 // told each triangle's packet address, for a module tagging polygons by what drew them
@@ -73,15 +73,15 @@ struct Push
 	float rect[4];
 };
 
-// (their numbers are in modules' lists of pipelines, pipelines.keys: one that's gone keeps its place)
-enum Kind : uint32_t { Flat, Tex, Blit, Pack, Cached, Decode, CachedOpaque, Lean, LeanOpaque, KindRetired, World, WorldOpaque, WorldOwnSolid, WorldSky, WorldOwnEdge, WorldEdge };
+// (their numbers are in modules' lists of pipelines, pipelines.keys: a change here renumbers those lists)
+enum Kind : uint32_t { Flat, Tex, Blit, Pack, Cached, Decode, CachedOpaque, Lean, LeanOpaque, World, WorldOpaque, WorldOwnSolid, WorldSky, WorldOwnEdge, WorldEdge };
 // a pipeline key's bit: drawn into a native scene (its render pass, with its depth buffer)
 constexpr uint32_t SceneBit = 1u << 22;
 constexpr uint32_t StencilMark = 1u << 24;	// a shadow's polygons: no colour, a spare bit of the stencil where not already darkened
 constexpr uint32_t StencilMarked = 1u << 25;	// and the one draw that darkens where that bit is, moving it to the bit that says it's done
 constexpr uint32_t PageAlpha = 1u << 26;	// drawn straight into a page (flushScene): alpha left as it's cleared, opaque. The display blends by each pixel's alpha, over black
 constexpr uint32_t CullBit = 1u << 23;	// a world's one-sided polygons: the backs not drawn
-// A world as a mesh (replay.h)
+// A world as a mesh (native_draw.h)
 struct WorldVertex
 {
 	int16_t x, y, z, layer;
@@ -96,7 +96,6 @@ struct WorldPush
 	float numbers[DeadstationWorldNumbers];	// a module's own world shaders' (deadstation_world_numbers)
 };
 constexpr vk::Format SceneFormat = vk::Format::eB8G8R8A8Unorm;	// a page's (Panel::format()): a whole frame is drawn straight into one
-constexpr int VeilBlend = 5;	// past the PlayStation's four: a plugin's fog (deadstation_veil)
 constexpr int BlockBlend = 6;	// no colour: it only marks the stencil (deadstation_shadows)
 constexpr int DarkenBlend = 7;	// what's there times the colour: a shadow, which can't lighten what's darker than it
 // the texture cache: texture pages decoded (through their CLUTs) into 256 x 256 slots of an RGBA atlas, so a textured
@@ -151,26 +150,9 @@ struct State
 	vk::UniqueRenderPass drawPass, colorPass, packPass;	// drawing with the stencil, without, packing
 	vk::UniqueFramebuffer drawFramebuffer, colorFramebuffer, packFramebuffer;
 	bool stencilOn = false;		// from the game's first use of the mask bit: drawing passes keep the stencil
-	// The scene's depth (DEADSTATION_GPU_DEPTH=0: none): each 3D triangle's corners carry the depth of the GTE projection
-	// that made them (patch 0022), and a drawing pass is drawn in three steps: its opaque 3D primitives nearest first,
-	// tested and written (what they hide is never shaded), its 2D primitives from before any 3D one (backgrounds) behind
-	// them, then the rest in the game's order (semi-transparent 3D tested, sprites and the HUD over everything). The depth
-	// lives in tile memory only (cleared at each pass, never stored). With the mask bit in play: the game's order only.
-	bool sceneDepth = false;
+	// the next triangle's corners' depths, from the GTE projection that made them (patch 0022)
 	float triDepth[3] = {};
-	bool triDepthValid = false;		// the next triangle's (set_triangle_depth)
-	struct Deferred
-	{
-		uint32_t first, count, key;
-		vk::Rect2D scissor;
-		Push push;
-		bool twoPasses;
-		uint8_t step;		// 0 opaque 3D, 1 background 2D, 2 the rest
-		float depth;
-	};
-	std::vector<Deferred> passPrims;
-	bool deferredAny3D = false;
-	float lastDepth = 1.f;
+	bool triDepthValid = false;		// (set_triangle_depth)
 	vk::UniqueSampler samplerFiltered;
 	vk::UniqueSampler sampler;
 	vk::UniqueDescriptorSetLayout setLayout;
@@ -200,7 +182,6 @@ struct State
 	// and its decode queued; the queue is decoded at the frame's end in one pass over the atlas (never between the
 	// frame's drawing passes). A slot is taken back only when unused for two frames (no thrashing), and is out of date
 	// once VRAM under its page or CLUT changes (each VRAM tile's slots, 128 bits).
-	bool texCache = false;
 	Image atlas;
 	vk::Format atlasFormat = vk::Format::eR8G8B8A8Unorm;	// A1R5G5B5 where it can be drawn into: the texels exactly, half the reads
 	vk::UniqueRenderPass atlasPass, atlasDecodePass;	// (decodes: a slot's texels not loaded, every one is written)
@@ -257,7 +238,6 @@ struct State
 	static constexpr unsigned TimedEvery = 8;
 	double gpuSeconds = 0, gpuKind[StampKinds] = {};
 	unsigned draws = 0;		// draw calls made
-	bool scenePerspective = true;	// DEADSTATION_SCENE_W=0 off
 	// this frame is 3D whose traced depths mean what they say (a module's plugin says so, deadstation_scene_perspective):
 	// elsewhere (2D layouts drawn through the GTE: a select screen's portraits) a corner's depth need not match where the
 	// corner is, and perspective would warp its texture
@@ -355,29 +335,9 @@ struct State
 		int source = 0;				// 0 the mesh, 1 the sky's, 2 the frame's own vertices
 	};
 	std::vector<SceneDraw> sceneDraws;
-	// Each frame kept, per scene, to be drawn again for its second blank (replay.h). By then the game has drawn the next
-	// frame (it flips, then draws, between blanks), so the in-between frame lies between two real frames.
-	struct Replay
-	{
-		deadstation::replay::Frame frame {};
-		std::vector<Vertex> vertices;
-		std::vector<float> z;			// the corners' view depths (0: no depth: stays where it is)
-		std::vector<uint8_t> object;	// bit 7: drawn with the depth bias of what's blended
-		std::vector<SceneDraw> draws;
-	} replays[SceneCount];
-	deadstation::replay::Frame replayLatest {};
-	bool replayPending = false;			// a frame was announced: its first primitive starts its recording
-	int replayRecording = -1;			// the scene being recorded into
-	int replayNewest = -1;				// the scene holding the newest frame
-	deadstation::replay::Steps replaySteps {};
-	int replayStepsFor = -1;			// the scene they take a step from (deadstation_replay_steps)
-	int replayObject = 0;
-	int lastShownScene = -1, lastShownX = -1, lastShownY = -1;
 	std::chrono::steady_clock::time_point lastPresentAt;
-	unsigned replayFrames = 0;
 	int tint[3] = { 256, 256, 256 };	// deadstation_tint
 	bool tinted = false;
-	Scene replayScene;					// where they're drawn (its own images: the frame shown stays as it was drawn)
 	uint64_t sceneReads[16] = {};		// the VRAM tiles recorded scene draws read (texels, CLUTs)
 	// the next triangle's precise corners (PGXP, set_precise_triangle), VRAM pixels
 	bool preciseValid = false;
@@ -530,7 +490,6 @@ vk::PipelineColorBlendAttachmentState blendState(int blend)
 	case 0: b.srcColorBlendFactor = F::eConstantColor; b.dstColorBlendFactor = F::eConstantColor; b.colorBlendOp = vk::BlendOp::eAdd; break;	// B/2 + F/2
 	case 1: b.srcColorBlendFactor = F::eOne; b.dstColorBlendFactor = F::eOne; b.colorBlendOp = vk::BlendOp::eAdd; break;	// B + F
 	case 2: b.srcColorBlendFactor = F::eOne; b.dstColorBlendFactor = F::eOne; b.colorBlendOp = vk::BlendOp::eReverseSubtract; break;	// B - F
-	case 4: b.srcColorBlendFactor = F::eConstantColor; b.dstColorBlendFactor = F::eOneMinusConstantColor; b.colorBlendOp = vk::BlendOp::eAdd; break;	// a veil
 	default: b.srcColorBlendFactor = F::eConstantColor; b.dstColorBlendFactor = F::eOne; b.colorBlendOp = vk::BlendOp::eAdd; break;	// B + F/4
 	}
 	return b;
@@ -598,13 +557,13 @@ vk::UniquePipeline buildPipeline(uint32_t key)
 	const bool scene = (key & SceneBit) != 0;
 	vk::PipelineDepthStencilStateCreateInfo depthStencil(vk::PipelineDepthStencilStateCreateFlags(), depthMode != 0, depthMode == 2,
 			scene ? vk::CompareOp::eGreaterOrEqual : vk::CompareOp::eLessOrEqual, false, stencilPass && kind != Pack, st, st);
-	const bool depthState = stencilPass || scene || (g.sceneDepth && kind != Pack && kind != Decode);
+	const bool depthState = stencilPass || scene;
 	vk::PipelineColorBlendAttachmentState attachment = blendState(kind == Pack ? 0 : blend);
 	if (kind == Pack)
 		attachment.colorWriteMask = vk::ColorComponentFlagBits::eR;
 	if (key & PageAlpha)
 		attachment.colorWriteMask &= ~vk::ColorComponentFlags(vk::ColorComponentFlagBits::eA);
-	const float constants = blend == 1 ? 0.5f : blend == VeilBlend ? 0.15f : 0.25f;
+	const float constants = blend == 1 ? 0.5f : 0.25f;
 	vk::PipelineColorBlendStateCreateInfo blendInfo(vk::PipelineColorBlendStateCreateFlags(), false, vk::LogicOp::eCopy, attachment,
 			{ constants, constants, constants, constants });
 	vk::DynamicState dynamics[2] = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
@@ -670,9 +629,9 @@ void startPipelines()
 				if (g.pipelines.count(key) != 0)
 					continue;
 			}
-			// (one no module draws any more; one of shaders this module didn't give)
+			// (one of shaders this module didn't give, or of a kind there's no longer: a list from an older build)
 			const uint32_t keyKind = key & 15;
-			if (keyKind == KindRetired || ((keyKind == WorldOwnSolid || keyKind == WorldOwnEdge) && !g.worldOwnVert))
+			if (keyKind > WorldEdge || ((keyKind == WorldOwnSolid || keyKind == WorldOwnEdge) && !g.worldOwnVert))
 				continue;
 			vk::UniquePipeline made = buildPipeline(key);
 			std::lock_guard<std::mutex> hold(g.pipelineLock);
@@ -749,58 +708,6 @@ void flushRun()
 	g.draws++;
 }
 
-// the pass's deferred primitives drawn (scene depth): opaque 3D nearest first, background 2D, the rest in order
-void flushDeferred()
-{
-	if (g.passPrims.empty())
-		return;
-	vk::CommandBuffer cmd = *g.slots[g.current].cmd;
-	std::vector<uint32_t> order;
-	order.reserve(g.passPrims.size());
-	for (uint32_t i = 0; i < g.passPrims.size(); i++)
-		if (g.passPrims[i].step == 0)
-			order.push_back(i);
-	std::stable_sort(order.begin(), order.end(), [](uint32_t a, uint32_t b) { return g.passPrims[a].depth < g.passPrims[b].depth; });
-	for (uint8_t step : { (uint8_t)1, (uint8_t)2 })
-		for (uint32_t i = 0; i < g.passPrims.size(); i++)
-			if (g.passPrims[i].step == step)
-				order.push_back(i);
-	uint32_t key = ~0u;
-	vk::Rect2D scissor;
-	bool first = true;
-	for (uint32_t i : order)
-	{
-		const auto& d = g.passPrims[i];
-		if (first || d.scissor != scissor)
-			cmd.setScissor(0, d.scissor), scissor = d.scissor;
-		first = false;
-		if (d.twoPasses)
-		{
-			// the opaque texels, then the semi-transparent ones blended
-			Push p = d.push;
-			p.flags[1] = 1;
-			cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline(d.key & ~(15u << 4)));
-			cmd.pushConstants(*g.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(p), &p);
-			cmd.draw(d.count, 1, d.first, 0);
-			p.flags[1] = 2;
-			cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline(d.key));
-			cmd.pushConstants(*g.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(p), &p);
-			cmd.draw(d.count, 1, d.first, 0);
-			key = d.key;
-			g.draws += 2;
-			continue;
-		}
-		if (d.key != key)
-			cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline(d.key)), key = d.key;
-		cmd.pushConstants(*g.layout, vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(d.push), &d.push);
-		cmd.draw(d.count, 1, d.first, 0);
-		g.draws++;
-	}
-	g.passPrims.clear();
-	g.deferredAny3D = false;
-	g.lastDepth = 1.f;
-}
-
 void endPass();
 
 // a drawing pass over (at least) the VRAM rect x0, y0 - x1, y1 (exclusive): on a tiled GPU a pass loads and stores all of
@@ -823,9 +730,8 @@ void beginPass(int x0, int y0, int x1, int y1, bool withArea = true)
 	const vk::Extent2D extent(VramW * S, VramH * S);
 	const vk::Rect2D area({ x0 * S, y0 * S }, vk::Extent2D((uint32_t)(x1 - x0) * S, (uint32_t)(y1 - y0) * S));
 	g.passStamp = stampOpen(s, StampPass);
-	const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(1.f, 0) };
 	s.cmd->beginRenderPass(vk::RenderPassBeginInfo(g.stencilOn ? *g.drawPass : *g.colorPass,
-			g.stencilOn ? *g.drawFramebuffer : *g.colorFramebuffer, area, g.sceneDepth ? 2u : 0u, clears), vk::SubpassContents::eInline);
+			g.stencilOn ? *g.drawFramebuffer : *g.colorFramebuffer, area), vk::SubpassContents::eInline);
 	g.passes++;
 	s.cmd->setViewport(0, vk::Viewport(0, 0, (float)extent.width, (float)extent.height, 0, 1));
 	vk::DeviceSize offset = 0;
@@ -837,7 +743,6 @@ void beginPass(int x0, int y0, int x1, int y1, bool withArea = true)
 void endPass()
 {
 	flushRun();
-	flushDeferred();
 	if (!g.inPass)
 		return;
 	vk::CommandBuffer cmd = *g.slots[g.current].cmd;
@@ -1634,8 +1539,6 @@ bool decodeNow(int index);
 
 int cachedSlot(uint32_t depth, uint16_t page, uint16_t clutX, uint16_t clutY)
 {
-	if (!g.texCache)
-		return -1;
 	if (depth > 2)
 		depth = 2;
 	const uint32_t key = (page & 0x1Fu) | depth << 5 | (depth < 2 ? ((uint32_t)(clutX >> 4) & 63u) << 7 | ((uint32_t)clutY & 511u) << 13 : 0u);
@@ -1874,18 +1777,6 @@ void decodeSlots(const std::vector<int>& ready)
 	stampClose(s, stamp);
 }
 
-// (a frame announced: its first primitive starts its record)
-void replayStart(int scene)
-{
-	if (!g.replayPending)
-		return;
-	g.replayPending = false;
-	g.replayRecording = g.replayNewest = scene;
-	State::Replay& fresh = g.replays[scene];
-	fresh.frame = g.replayLatest;
-	fresh.vertices.clear(), fresh.z.clear(), fresh.object.clear(), fresh.draws.clear();
-}
-
 // a primitive's triangles (3 corners each); textured ones sample the page and CLUT given
 void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16_t clutX, uint16_t clutY)
 {
@@ -2069,7 +1960,7 @@ void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16
 			for (int i = 0; i < 3; i++)
 			{
 				const float z = g.triDepth[i] - (opaque ? 0.f : 32.f);
-				if (g.scenePerspective && g.frameIs3D)
+				if (g.frameIs3D)
 					d[i] = scenePerspectiveDepth(z), w[i] = std::max(g.triDepth[i], 1.f);
 				else
 					d[i] = sceneFlatDepth(z);
@@ -2094,30 +1985,6 @@ void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16
 		s->vertexUsed += n * sizeof(Vertex);
 		g.vertices += n;
 		g.sceneDrawCount++;
-		// (the frame kept for its in-between frame)
-		replayStart(si);
-		if (g.replayRecording == si)
-		{
-			State::Replay& record = g.replays[si];
-			const uint32_t base = (uint32_t)record.vertices.size();
-			const uint8_t tag = (uint8_t)(g.replayObject & 0x7F) | (is3D && !(blend == 0 && !twoPasses) ? 0x80 : 0);
-			record.vertices.insert(record.vertices.end(), built, built + n);
-			for (uint32_t i = 0; i < n; i++)
-			{
-				record.z.push_back(is3D ? g.triDepth[i < 3 ? i : 0] : 0.f);
-				record.object.push_back(tag);
-			}
-			// (its draw: the same joining as below, in the record's numbering)
-			const int sx0 = std::clamp(sceneX(S, g.area[0]), 0, (int)g.sceneW), sy0 = std::clamp(sceneY(S, g.area[1]), 0, (int)g.sceneH);
-			const int sx1 = std::clamp(sceneX(S, g.area[2] + 1), 0, (int)g.sceneW), sy1 = std::clamp(sceneY(S, g.area[3] + 1), 0, (int)g.sceneH);
-			const vk::Rect2D area({ sx0, sy0 }, { (uint32_t)std::max(0, sx1 - sx0), (uint32_t)std::max(0, sy1 - sy0) });
-			State::SceneDraw *last = record.draws.empty() ? nullptr : &record.draws.back();
-			if (last != nullptr && last->count != 0 && last->key == key && last->twoPasses == twoPasses && last->scissor == area &&
-					last->first + last->count == base && memcmp(&last->push, &p, sizeof(p)) == 0)
-				last->count += n;
-			else
-				record.draws.push_back({ si, base, n, key, area, p, twoPasses, 0 });
-		}
 		if (kind == Tex)
 		{
 			sceneMarkReads(texelArea[0], texelArea[1], texelArea[2], texelArea[3]);
@@ -2185,43 +2052,7 @@ void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16
 		s = &g.slots[g.current];
 	}
 	uint32_t key = kind | (blend << 4) | stencilBits();
-	// the scene depth: 3D (a triangle with the depths of its corners), opaque or not; else 2D, a background before any 3D
-	const bool depthOn = g.sceneDepth && !g.stencilOn;
-	uint8_t step = 2;
-	float depths[3] = { 1.f, 1.f, 1.f };
-	if (depthOn)
-	{
-		if (is3D)
-		{
-			for (int i = 0; i < 3; i++)
-				depths[i] = g.triDepth[i] * (1.f / 65536.f);
-			step = blend == 0 && !twoPasses ? 0 : 2;
-			key |= (step == 0 ? 2u : 1u) << 20;
-			g.lastDepth = (depths[0] + depths[1] + depths[2]) / 3.f;
-		}
-		else if (!g.deferredAny3D)
-			step = 1, key |= 1u << 20;	// behind every 3D primitive (depth 1, the cleared far end)
-		else if (n == 3)
-		{
-			// a polygon without a depth among 3D ones: at the depth of the 3D primitive before it (the game's order)
-			for (float& d : depths)
-				d = g.lastDepth;
-			key |= 1u << 20;
-		}
-	}
-	if (depthOn)
-	{
-		const uint32_t first = (uint32_t)(s->vertexUsed / sizeof(Vertex));
-		memcpy(s->vertexMap + s->vertexUsed, v, n * sizeof(Vertex));
-		Vertex *at = (Vertex *)(s->vertexMap + s->vertexUsed);
-		for (uint32_t i = 0; i < n; i++)
-			at[i].depth = depths[i < 3 ? i : 0];
-		s->vertexUsed += n * sizeof(Vertex);
-		g.passPrims.push_back({ first, n, key, sc, p, twoPasses, step, (depths[0] + depths[1] + depths[2]) / 3.f });
-		g.deferredAny3D = g.deferredAny3D || is3D;
-		g.vertices += n;
-	}
-	else if (!g.runOpen || g.runKey != key || g.runScissor != sc || memcmp(&g.runPush, &p, sizeof(p)) != 0)
+	if (!g.runOpen || g.runKey != key || g.runScissor != sc || memcmp(&g.runPush, &p, sizeof(p)) != 0)
 	{
 		flushRun();
 		g.runOpen = true;
@@ -2230,13 +2061,10 @@ void primitive(bool textured, const Vertex *v, uint32_t n, uint16_t page, uint16
 		g.runFirst = (uint32_t)(s->vertexUsed / sizeof(Vertex));
 		g.runCount = 0;
 	}
-	if (!depthOn)
-	{
-		memcpy(s->vertexMap + s->vertexUsed, v, n * sizeof(Vertex));
-		s->vertexUsed += n * sizeof(Vertex);
-		g.runCount += n;
-		g.vertices += n;
-	}
+	memcpy(s->vertexMap + s->vertexUsed, v, n * sizeof(Vertex));
+	s->vertexUsed += n * sizeof(Vertex);
+	g.runCount += n;
+	g.vertices += n;
 	if (dx0 < dx1 && dy0 < dy1)
 		markDirty(dx0, dy0, dx1 - dx0, dy1 - dy0);
 	if (overScene)
@@ -2494,10 +2322,8 @@ void gpuSelfTest()
 		const vk::Pipeline blitPipe = pipeline(Blit);
 		auto fills = [&](vk::RenderPass pass, vk::Framebuffer fb, vk::Rect2D area, float vw, float vh, int q)
 		{
-			const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(1.f, 0) };
 			cmd->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *pool, q);
-			cmd->beginRenderPass(vk::RenderPassBeginInfo(pass, fb, area, g.sceneDepth && pass != *ownPass ? 2u : 0u, clears),
-					vk::SubpassContents::eInline);
+			cmd->beginRenderPass(vk::RenderPassBeginInfo(pass, fb, area), vk::SubpassContents::eInline);
 			cmd->setViewport(0, vk::Viewport(0, 0, vw, vh, 0, 1));
 			cmd->setScissor(0, vk::Rect2D({ 0, 0 }, { W, H }));
 			cmd->bindPipeline(vk::PipelineBindPoint::eGraphics, blitPipe);
@@ -2545,25 +2371,12 @@ bool init()
 		g.dev = video.gpuDevice();
 		vk::Device d = g.dev.device;
 		const uint32_t w = VramW * g.scale, h = VramH * g.scale;
-		{
-			// DEADSTATION_GPU_DEPTH=1 (off by default: it did not lower the drawing's GPU time)
-			const char *depth = getenv("DEADSTATION_GPU_DEPTH");
-			g.sceneDepth = depth != nullptr && strcmp(depth, "1") == 0;
-		}
-		for (vk::Format f : g.sceneDepth ? std::initializer_list<vk::Format> { vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint } :
-				std::initializer_list<vk::Format> { vk::Format::eS8Uint, vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint })
+		for (vk::Format f : { vk::Format::eS8Uint, vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint })
 			if (g.dev.physicalDevice.getFormatProperties(f).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment)
 			{
 				g.stencilFormat = f;
 				break;
 			}
-		if (g.stencilFormat == vk::Format::eUndefined && g.sceneDepth)
-		{
-			g.sceneDepth = false;
-			for (vk::Format f : { vk::Format::eS8Uint })
-				if (g.dev.physicalDevice.getFormatProperties(f).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment)
-					g.stencilFormat = f;
-		}
 		if (g.stencilFormat == vk::Format::eUndefined)
 			throw std::runtime_error("no stencil format");
 		using U = vk::ImageUsageFlagBits;
@@ -2589,23 +2402,15 @@ bool init()
 					vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
 					vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral },
 			{ vk::AttachmentDescriptionFlags(), g.stencilFormat, vk::SampleCountFlagBits::e1,
-					g.sceneDepth ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad,
-					g.sceneDepth ? vk::AttachmentStoreOp::eDontCare : vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eLoad,
+					vk::AttachmentLoadOp::eLoad, vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eLoad,
 					vk::AttachmentStoreOp::eStore, vk::ImageLayout::eDepthStencilAttachmentOptimal, vk::ImageLayout::eDepthStencilAttachmentOptimal },
 		};
-		// the colour pass (no mask bit in play): with the order depth, the depth attachment too, its stencil not kept
-		vk::AttachmentDescription colorAttachments[2] = { drawAttachments[0], drawAttachments[1] };
-		colorAttachments[1].stencilLoadOp = vk::AttachmentLoadOp::eDontCare;
-		colorAttachments[1].stencilStoreOp = vk::AttachmentStoreOp::eDontCare;
 		vk::AttachmentReference colorRef(0, vk::ImageLayout::eGeneral);
 		vk::AttachmentReference stencilRef(1, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 		vk::SubpassDescription drawSubpass(vk::SubpassDescriptionFlags(), vk::PipelineBindPoint::eGraphics, nullptr, colorRef, nullptr, &stencilRef);
 		g.drawPass = d.createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(), drawAttachments, drawSubpass));
 		vk::SubpassDescription colorSubpass(vk::SubpassDescriptionFlags(), vk::PipelineBindPoint::eGraphics, nullptr, colorRef);
-		if (g.sceneDepth)
-			g.colorPass = d.createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(), colorAttachments, drawSubpass));
-		else
-			g.colorPass = d.createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(), drawAttachments[0], colorSubpass));
+		g.colorPass = d.createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(), drawAttachments[0], colorSubpass));
 		vk::AttachmentDescription packAttachment(vk::AttachmentDescriptionFlags(), vk::Format::eR16Uint, vk::SampleCountFlagBits::e1,
 				vk::AttachmentLoadOp::eLoad, vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
 				vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral);
@@ -2613,12 +2418,8 @@ bool init()
 		g.packPass = d.createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(), packAttachment, packSubpass));
 		vk::ImageView drawViews[2] = { *g.scaled.view, *g.stencil.view };
 		g.drawFramebuffer = d.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.drawPass, drawViews, w, h, 1));
-		if (g.sceneDepth)
-			g.colorFramebuffer = d.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.colorPass, drawViews,
-					w, h, 1));
-		else
-			g.colorFramebuffer = d.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.colorPass,
-					*g.scaled.view, w, h, 1));
+		g.colorFramebuffer = d.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.colorPass,
+				*g.scaled.view, w, h, 1));
 		g.packFramebuffer = d.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.packPass, *g.raw.view,
 				VramW, VramH, 1));
 		vk::AttachmentDescription atlasAttachment = drawAttachments[0];
@@ -2712,8 +2513,6 @@ bool init()
 		// filtered). Where the screen is wider, a frame goes through the page's pass and its black bars, never straight into a page
 		// (Video::pageForFrame: a frame the page's size only)
 		{
-			const char *perspective = getenv("DEADSTATION_SCENE_W");
-			g.scenePerspective = perspective == nullptr || strcmp(perspective, "0") != 0;
 			const char *env = getenv("DEADSTATION_SCENE");
 			g.sceneOn = env == nullptr || strcmp(env, "0") != 0;
 			const vk::Extent2D picture = video.panel().picture().extent;
@@ -2775,7 +2574,6 @@ bool init()
 		s.cmd->clearColorImage(*g.raw.image, vk::ImageLayout::eGeneral, vk::ClearColorValue(std::array<uint32_t, 4> { 0, 0, 0, 0 }), color);
 		barrier(*s.cmd);
 		g.ready = true;
-		g.texCache = getenv("DEADSTATION_TEXCACHE") == nullptr || strcmp(getenv("DEADSTATION_TEXCACHE"), "0") != 0;
 		g.perf = getenv("DEADSTATION_PERF") != nullptr;
 		if (g.perf && hostVideo().timestampNs() > 0)
 			g.timestamps = g.dev.device.createQueryPoolUnique(vk::QueryPoolCreateInfo(vk::QueryPoolCreateFlags(),
@@ -2864,8 +2662,6 @@ void bFill(int x, int y, int w, int h, uint16_t color)
 			const int sx0 = sceneX(scn, x), sy0 = sceneY(scn, y), sx1 = sceneX(scn, x + w), sy1 = sceneY(scn, y + h);
 			g.sceneDraws.push_back({ i, 0, 0, 0, vk::Rect2D({ sx0, sy0 }, { (uint32_t)std::max(0, sx1 - sx0), (uint32_t)std::max(0, sy1 - sy0) }),
 					Push {}, false, color });
-			if (g.replayRecording == i)
-				g.replays[i].draws.push_back(g.sceneDraws.back());
 			sceneMarkDrawn(scn, x, y, x + w, y + h);
 			scn.lastUsed = g.texFrame;
 			g.fills++;
@@ -2886,7 +2682,6 @@ void bFill(int x, int y, int w, int h, uint16_t color)
 			const int rx = px & (VramW - 1), pw = std::min(x + w - px, VramW - rx);
 			beginPass(rx, ry, rx + pw, ry + ph, false);
 			flushRun();
-			flushDeferred();
 			vk::CommandBuffer cmd = *g.slots[g.current].cmd;
 			const vk::Rect2D r({ rx * g.scale, ry * g.scale }, vk::Extent2D((uint32_t)pw * g.scale, (uint32_t)ph * g.scale));
 			vk::ClearAttachment clears[2] = {
@@ -3037,7 +2832,7 @@ void quad(bool textured, const Vertex& a, const Vertex& b, const Vertex& c, cons
 	const Vertex v[6] = { a, b, c, b, d, c };
 	primitive(textured, v, 6, page, cx, cy);
 }
-// A plugin's polygons in one block (replay.h): opaque, textured, with depths, in one draw area: what primitive() works out for
+// A plugin's polygons in one block (native_draw.h): opaque, textured, with depths, in one draw area: what primitive() works out for
 // each of its triangles, here once (the scene, the area, the marking of tiles) or once per texture page. Anything else
 // (blended, a page not in the cache yet, no scene) goes through primitive() as usual.
 void bulkTriangles(const uint8_t *bytes, int count)
@@ -3076,11 +2871,8 @@ void bulkTriangles(const uint8_t *bytes, int count)
 	State::Scene& S = g.scenes[si];
 	sceneSync(S);
 	bSetSemi(0, 0);
-	replayStart(si);
-	const bool recording = g.replayRecording == si;
-	State::Replay& record = g.replays[si];
 	const float kx = 1024.f / (float)S.aw, ky = 512.f / (float)S.ah, ax = (float)S.ax, ay = (float)S.ay;
-	const bool perspective = g.scenePerspective && g.frameIs3D;
+	const bool perspective = g.frameIs3D;
 	const uint32_t baseKey = SceneBit | stencilBits() | 2u << 20;
 	const int sx0 = std::clamp(sceneX(S, g.area[0]), 0, (int)g.sceneW), sy0 = std::clamp(sceneY(S, g.area[1]), 0, (int)g.sceneH);
 	const int sx1 = std::clamp(sceneX(S, g.area[2] + 1), 0, (int)g.sceneW), sy1 = std::clamp(sceneY(S, g.area[3] + 1), 0, (int)g.sceneH);
@@ -3093,14 +2885,7 @@ void bulkTriangles(const uint8_t *bytes, int count)
 	int memoSlot = -1;
 	uint8_t memoClass = 7;
 	float bx0 = 1e9f, by0 = 1e9f, bx1 = -1e9f, by1 = -1e9f;
-	const uint8_t tag = (uint8_t)(g.replayObject & 0x7F);
 	Slot *s = &slot();
-	if (recording)
-	{
-		record.vertices.reserve(record.vertices.size() + (size_t)count * 3);
-		record.z.reserve(record.z.size() + (size_t)count * 3);
-		record.object.reserve(record.object.size() + (size_t)count * 3);
-	}
 	for (int i = 0; i < count; i++, bytes += sizeof(t))
 	{
 		std::memcpy(&t, bytes, sizeof(t));
@@ -3162,7 +2947,6 @@ void bulkTriangles(const uint8_t *bytes, int count)
 			s = &slot();
 		}
 		Vertex built[3];
-		float zs[3];
 		const float u0 = (float)(t.uv[0] & 0xFF), u1 = (float)(t.uv[1] & 0xFF), u2 = (float)(t.uv[2] & 0xFF);
 		const float v0 = (float)(t.uv[0] >> 8), v1 = (float)(t.uv[1] >> 8), v2 = (float)(t.uv[2] >> 8);
 		for (int j = 0; j < 3; j++)
@@ -3174,7 +2958,6 @@ void bulkTriangles(const uint8_t *bytes, int count)
 			v.page = t.page, v.clutX = (uint16_t)memoSlot, v.clutY = clutY, v.flags = t.raw ? 1 : 0;
 			tintCorner(v);
 			const float z = t.z[j], zd = z + 32.f * (float)t.layer;
-			zs[j] = z;
 			if (perspective)
 				v.depth = scenePerspectiveDepth(zd), v.w = std::max(z, 1.f);
 			else
@@ -3193,18 +2976,6 @@ void bulkTriangles(const uint8_t *bytes, int count)
 			last->count += 3;
 		else
 			g.sceneDraws.push_back({ si, first, 3, key, box, p, false, 0 });
-		if (recording)
-		{
-			const uint32_t base = (uint32_t)record.vertices.size();
-			record.vertices.insert(record.vertices.end(), built, built + 3);
-			record.z.insert(record.z.end(), zs, zs + 3);
-			record.object.insert(record.object.end(), 3, (uint8_t)(tag | (t.layer > 0 ? t.layer & 15 : 0) << 3));
-			State::SceneDraw *r = record.draws.empty() ? nullptr : &record.draws.back();
-			if (r != nullptr && r->count != 0 && r->key == key && !r->twoPasses && r->scissor == box && r->first + r->count == base)
-				r->count += 3;
-			else
-				record.draws.push_back({ si, base, 3, key, box, p, false, 0 });
-		}
 		g.vertices += 3;
 		g.sceneDrawCount++;
 		g.drawnSinceShown++;
@@ -3215,13 +2986,13 @@ void bulkTriangles(const uint8_t *bytes, int count)
 		sceneMarkDrawn(S, std::max((int)bx0, ax0), std::max((int)by0, ay0), std::min((int)bx1 + 1, ax1), std::min((int)by1 + 1, ay1));
 }
 
-// A plugin's added light (replay.h): one draw into the scene, in the shader the PlayStation's untextured polygons use, at full colour
-// mode: 0 light added, 1 a veil, 2 a shadow darkening, 3 the stencil marked alone, 4 depth alone
+// A plugin's added light (native_draw.h): one draw into the scene, in the shader the PlayStation's untextured polygons use, at full colour
+// mode: 0 light added, 2 a shadow darkening, 3 the stencil marked alone, 4 depth alone, 5 flat
 void bulkGlows(const uint8_t *bytes, int count, int mode)
 {
 	if (!g.ready || count <= 0)
 		return;
-	const bool veil = mode == 1, shadow = mode == 2 || mode == 3;
+	const bool shadow = mode == 2 || mode == 3;
 	if (shadow && !g.stencilOn)
 	{
 		// (the scene's stencil, as the PlayStation's mask bit has it)
@@ -3242,12 +3013,7 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 		return;
 	State::Scene& S = g.scenes[si];
 	sceneSync(S);
-	replayStart(si);
-	const bool recording = g.replayRecording == si;
-	State::Replay& record = g.replays[si];
-	const uint32_t recordFirst = (uint32_t)record.vertices.size();
-	const uint8_t tag = (uint8_t)(g.replayObject & 0x7F);
-	const bool perspective = g.scenePerspective && g.frameIs3D;
+	const bool perspective = g.frameIs3D;
 	bool anyDepth = false;
 	const float kx = 1024.f / (float)S.aw, ky = 512.f / (float)S.ah, ox = (float)S.ax, oy = (float)S.ay;
 	const int sx0 = std::clamp(sceneX(S, g.area[0]), 0, (int)g.sceneW), sy0 = std::clamp(sceneY(S, g.area[1]), 0, (int)g.sceneH);
@@ -3286,23 +3052,15 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 					v.depth = sceneFlatDepth(t.z[j]);
 			}
 			bx0 = std::min(bx0, t.x[j]), by0 = std::min(by0, t.y[j]), bx1 = std::max(bx1, t.x[j]), by1 = std::max(by1, t.y[j]);
-			if (recording)
-			{
-				record.vertices.push_back(v);
-				record.z.push_back(veil ? 0.f : t.z[j]);	// (a veil keeps its place: its corners are the screen's)
-				record.object.push_back(tag);
-			}
 		}
 		std::memcpy(s->vertexMap + s->vertexUsed, built, sizeof(built));
 		s->vertexUsed += sizeof(built);
 	}
 	// added: the PlayStation's blend mode 1
 	constexpr uint32_t Added = 1 + 1;
-	const uint32_t blendKey = mode == 5 ? 0u : mode == 1 ? (uint32_t)VeilBlend : mode >= 2 ? (uint32_t)BlockBlend : Added;
+	const uint32_t blendKey = mode == 5 ? 0u : mode >= 2 ? (uint32_t)BlockBlend : Added;
 	const uint32_t key = (mode == 2 ? StencilMark : 0u) | Flat | blendKey << 4 | SceneBit | (shadow ? 3u << 8 | 1u << 12 : stencilBits()) | (mode == 4 ? 2u << 20 : anyDepth ? 1u << 20 : 0u);
 	g.sceneDraws.push_back({ si, first, (uint32_t)count * 3, key, box, p, false, 0 });
-	if (recording)
-		record.draws.push_back({ si, recordFirst, (uint32_t)count * 3, key, box, p, false, 0 });
 	// A shadow: hundreds of polygons over each other, each one a blended object to this GPU if it were darkened as it's drawn: 8 ms a frame close up. So they only mark the stencil,
 	// which runs no shader, and one quad over them darkens what they marked.
 	if (mode == 2)
@@ -3315,7 +3073,7 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 			Vertex& v = quadVertices[j];
 			v = Vertex {};
 			v.x = xs[j], v.y = ys[j];
-			// (the game's shade, 0 under a bright sun's hard shadow, up to a soft overcast one's grey: half of what's there, up to three quarters)
+			// (what's there times 128 + the polygons' colour, in 255ths: colour 0 leaves half of it, a paler one more)
 			v.r = (uint8_t)std::min(128u + (shadowRgb & 255), 255u), v.g = (uint8_t)std::min(128u + ((shadowRgb >> 8) & 255), 255u), v.b = (uint8_t)std::min(128u + ((shadowRgb >> 16) & 255), 255u);
 			v.depth = 0, v.w = 1.f;
 		}
@@ -3324,8 +3082,6 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 		s->vertexUsed += sizeof(quadVertices);
 		const uint32_t quadKey = StencilMarked | Flat | (uint32_t)DarkenBlend << 4 | SceneBit | 3u << 8 | 1u << 12;
 		g.sceneDraws.push_back({ si, quadFirst, 6, quadKey, box, p, false, 0 });
-		if (recording)
-			g.replays[si].draws.push_back({ si, quadFirst, 6, quadKey, box, p, false, 0 });
 		g.vertices += 6;
 	}
 	g.vertices += (uint32_t)count * 3;
@@ -3412,7 +3168,6 @@ void shutdownGpu()
 	if (!g.ready)
 		return;
 	submit();
-	hostVideo().submitDrain();
 	g.dev.device.waitIdle();
 }
 
@@ -3482,7 +3237,7 @@ void pageClearCounts(int depth, uint16_t page, uint16_t clutX, uint16_t clutY, s
 	}
 }
 
-// A world's mesh (replay.h): its polygons into their buffer, by kind and cell, each naming the atlas slot it'll always find its texture in
+// A world's mesh (native_draw.h): its polygons into their buffer, by kind and cell, each naming the atlas slot it'll always find its texture in
 void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells)
 {
 	if (!g.ready)
@@ -4017,150 +3772,6 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 	s->vertexUsed = (s->vertexUsed + sizeof(Vertex) - 1) / sizeof(Vertex) * sizeof(Vertex);
 }
 
-// the kept frame drawn again half way to the next, into the replay scene. A corner's place in view space from its screen
-// position and depth; moved by half its object's motion to the next frame; projected back.
-bool drawReplay(int scene)
-{
-	using deadstation::replay::Frame;
-	using deadstation::replay::Transform;
-	if (g.perf)
-	{
-		static unsigned told = 0;
-		if (told++ % 120 == 0)
-			DS_LOG("recomp replay: scene %d, newest %d, recording %d, this frame %s with %zu draws, h %.0f; the newest %s", scene, g.replayNewest,
-					g.replayRecording, g.replays[scene].frame.valid ? "valid" : "invalid", g.replays[scene].draws.size(), g.replays[scene].frame.h,
-					g.replayNewest >= 0 && g.replays[g.replayNewest].frame.valid ? "valid" : "invalid");
-	}
-	// the real step, if the game gave it; else half way to the next frame, if there is one yet
-	const bool given = g.replayStepsFor == scene;
-	if (!given && (g.replayNewest < 0 || g.replayNewest == scene))
-		return false;
-	State::Scene& shown = g.scenes[scene];
-	State::Replay& R = g.replays[scene];
-	const Frame& now = R.frame, &next = given ? R.frame : g.replays[g.replayNewest].frame;
-	if (!now.valid || !next.valid || R.draws.empty() || now.h <= 0)
-		return false;
-	using Step = deadstation::replay::Step;
-	Step step[deadstation::replay::MaxObjects];
-	for (unsigned o = 0; o < deadstation::replay::MaxObjects; o++)
-	{
-		if (given)
-		{
-			step[o] = g.replaySteps.objects[o];
-			continue;
-		}
-		Step& st = step[o];
-		const Transform& a = next.objects[o], &b = now.objects[o];
-		for (int i = 0; i < 9; i++)
-			st.r[i] = i % 4 == 0 ? 1.f : 0.f;
-		st.t[0] = st.t[1] = st.t[2] = 0;
-		if (!a.present || !b.present)
-			continue;
-		// the rotation to the next frame: a.r x inverse(b.r)
-		const float *m = b.r;
-		const float c00 = m[4] * m[8] - m[5] * m[7], c01 = m[5] * m[6] - m[3] * m[8], c02 = m[3] * m[7] - m[4] * m[6];
-		const float det = m[0] * c00 + m[1] * c01 + m[2] * c02;
-		if (std::fabs(det) < 1e-6f)
-			continue;
-		const float k = 1.f / det;
-		const float inv[9] = { c00 * k, (m[2] * m[7] - m[1] * m[8]) * k, (m[1] * m[5] - m[2] * m[4]) * k, c01 * k, (m[0] * m[8] - m[2] * m[6]) * k,
-			(m[2] * m[3] - m[0] * m[5]) * k, c02 * k, (m[1] * m[6] - m[0] * m[7]) * k, (m[0] * m[4] - m[1] * m[3]) * k };
-		float rel[9];
-		for (int i = 0; i < 3; i++)
-			for (int j = 0; j < 3; j++)
-				rel[3 * i + j] = a.r[3 * i] * inv[j] + a.r[3 * i + 1] * inv[3 + j] + a.r[3 * i + 2] * inv[6 + j];
-		float tr[3];
-		for (int i = 0; i < 3; i++)
-			tr[i] = a.t[i] - (rel[3 * i] * b.t[0] + rel[3 * i + 1] * b.t[1] + rel[3 * i + 2] * b.t[2]);
-		// a camera cut or an object put back in its place: no step
-		if (tr[0] * tr[0] + tr[1] * tr[1] + tr[2] * tr[2] > 4000.f * 4000.f || rel[0] + rel[4] + rel[8] < 2.0f)
-			continue;
-		for (int i = 0; i < 9; i++)
-			st.r[i] = (rel[i] + (i % 4 == 0 ? 1.f : 0.f)) * 0.5f;
-		for (int i = 0; i < 3; i++)
-			st.t[i] = tr[i] * 0.5f;
-	}
-	const size_t bytes = R.vertices.size() * sizeof(Vertex);
-	if (bytes > VertexBytes)
-		return false;
-	if (!g.replayScene.color.image)
-	{
-		using U = vk::ImageUsageFlagBits;
-		makeImage(g.replayScene.color, SceneFormat, g.sceneW, g.sceneH, U::eColorAttachment | U::eSampled | U::eTransferSrc | U::eTransferDst,
-				vk::ImageAspectFlagBits::eColor);
-		const vk::ImageAspectFlags depthAspect = g.sceneStencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil :
-				vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth);
-		makeImage(g.replayScene.depth, g.sceneDepthFormat, g.sceneW, g.sceneH, U::eDepthStencilAttachment, depthAspect);
-		const vk::ImageView views[2] = { *g.replayScene.color.view, *g.replayScene.depth.view };
-		g.replayScene.framebuffer = g.dev.device.createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *g.scenePasses[0],
-				views, g.sceneW, g.sceneH, 1));
-		endPass();
-		Slot& s0 = slot();
-		const auto to = [&](vk::Image image, vk::ImageAspectFlags aspect, vk::ImageLayout layout) {
-			vk::ImageMemoryBarrier b(vk::AccessFlags(), vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eMemoryRead,
-					vk::ImageLayout::eUndefined, layout, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image,
-					vk::ImageSubresourceRange(aspect, 0, 1, 0, 1));
-			s0.cmd->pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlags(),
-					nullptr, nullptr, b);
-		};
-		to(*g.replayScene.color.image, vk::ImageAspectFlagBits::eColor, vk::ImageLayout::eGeneral);
-		to(*g.replayScene.depth.image, depthAspect, vk::ImageLayout::eDepthStencilAttachmentOptimal);
-	}
-	endPass();
-	Slot *s = &slot();
-	if (s->vertexUsed + bytes > VertexBytes)
-	{
-		submit();
-		s = &slot();
-	}
-	Vertex *at = (Vertex *)(s->vertexMap + s->vertexUsed);
-	const uint32_t base = (uint32_t)(s->vertexUsed / sizeof(Vertex));
-	const float kx = 1024.f / (float)shown.aw, ky = 512.f / (float)shown.ah, ax = (float)shown.ax, ay = (float)shown.ay;
-	const float ofx = now.ofx, ofy = now.ofy, h = now.h, ox = now.drawX, oy = now.drawY;
-	const size_t n = R.vertices.size();
-	for (size_t i = 0; i < n; i++)
-	{
-		Vertex v = R.vertices[i];
-		const float z = R.z[i];
-		if (z > 0)
-		{
-			const uint8_t tag = R.object[i];
-			const Step& st = step[tag & 7];
-			const float sx = v.x / kx + ax - ox, sy = v.y / ky + ay - oy;
-			const float X = (sx - ofx) * z / h, Y = (sy - ofy) * z / h;
-			const float x1 = st.r[0] * X + st.r[1] * Y + st.r[2] * z + st.t[0];
-			const float y1 = st.r[3] * X + st.r[4] * Y + st.r[5] * z + st.t[1];
-			const float z1 = std::max(st.r[6] * X + st.r[7] * Y + st.r[8] * z + st.t[2], 1.f);
-			v.x = (ofx + x1 * h / z1 + ox - ax) * kx;
-			v.y = (ofy + y1 * h / z1 + oy - ay) * ky;
-			const float zd = z1 + 32.f * (float)((tag >> 3) & 15) - ((tag & 0x80) != 0 ? 32.f : 0.f);
-			if (g.scenePerspective && g.frameIs3D)
-				v.depth = scenePerspectiveDepth(zd), v.w = z1;
-			else
-				v.depth = sceneFlatDepth(zd);
-		}
-		at[i] = v;
-	}
-	s->vertexUsed += bytes;
-	vk::CommandBuffer cmd = *s->cmd;
-	const uint32_t stamp = stampOpen(*s, StampScene);
-	const vk::Rect2D all({ 0, 0 }, { g.sceneW, g.sceneH });
-	const vk::ClearValue clears[2] = { vk::ClearColorValue(), vk::ClearDepthStencilValue(0.f, 0) };
-	cmd.beginRenderPass(vk::RenderPassBeginInfo(*g.scenePasses[0], *g.replayScene.framebuffer, all, 2, clears), vk::SubpassContents::eInline);
-	cmd.setViewport(0, vk::Viewport(0, 0, (float)g.sceneW, (float)g.sceneH, 0, 1));
-	vk::DeviceSize offset = 0;
-	cmd.bindVertexBuffers(0, *s->vertices, offset);
-	cmd.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *g.layout, 0, g.set, nullptr);
-	const vk::ClearAttachment black(vk::ImageAspectFlagBits::eColor, 0, vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 0.f }));
-	cmd.clearAttachments(black, vk::ClearRect(all, 0, 1));
-	issueSceneDraws(cmd, R.draws.data(), R.draws.size(), base);
-	cmd.endRenderPass();
-	barrier(cmd);
-	stampClose(*s, stamp);
-	g.replayFrames++;
-	return true;
-}
-
 int presentVram(int dx, int dy, int w, int h)
 {
 	if (!g.ready)
@@ -4258,13 +3869,8 @@ int presentVram(int dx, int dy, int w, int h)
 	}
 	if (shown < 0)
 		refreshScaled(dx, dy, w, h);
-	// a blank showing the same frame again: its in-between frame, when its module gives the motion
-	const bool repeat = shown >= 0 && shown == g.lastShownScene && dx == g.lastShownX && dy == g.lastShownY;
-	// (the last frame came late: the GPU is behind, and an in-between frame would make the game wait for it: a shown frame
-	// is given up rather than the game's speed)
 	const auto presentAt = std::chrono::steady_clock::now();
 	const double sinceLast = std::chrono::duration<double>(presentAt - g.lastPresentAt).count();
-	const bool late = sinceLast > 0.0195;
 	if (g.perf && sinceLast > 0.06 && sinceLast < 2.0)
 	{
 		timespec up {};
@@ -4273,9 +3879,7 @@ int presentVram(int dx, int dy, int w, int h)
 				g.lastRecordMs, g.lastPageMs);
 	}
 	g.lastPresentAt = presentAt;
-	const bool replayed = repeat && !late && !g.frameOnPage && drawReplay(shown);
 	const auto recordedAt = std::chrono::steady_clock::now();
-	g.lastShownScene = shown, g.lastShownX = dx, g.lastShownY = dy;
 	// the texture cache's queued pages, for the next frame
 	decodePending();
 	g.quickDecodes = 0;
@@ -4306,7 +3910,7 @@ int presentVram(int dx, int dy, int w, int h)
 		if (g.frameOnPage)
 			fence = hostVideo().framePage(before);
 		else
-			fence = hostVideo().frameImage(replayed ? *g.replayScene.color.view : *scn.color.view, g.sceneW, g.sceneH, (uint32_t)x0, (uint32_t)y0, shownW, shownH, before);
+			fence = hostVideo().frameImage(*scn.color.view, g.sceneW, g.sceneH, (uint32_t)x0, (uint32_t)y0, shownW, shownH, before);
 		scn.depthStarted = false, scn.any3D = false, scn.lastUsed = g.texFrame;
 	}
 	else
@@ -4382,7 +3986,7 @@ int presentVram(int dx, int dy, int w, int h)
 			g.vertices = 0;
 		}
 	}
-	hostFrameShown((int)shownW, (int)shownH, g.drawnSinceShown != 0 || replayed);
+	hostFrameShown((int)shownW, (int)shownH, g.drawnSinceShown != 0);
 	g.drawnSinceShown = 0;
 	return 1;
 }
@@ -4432,7 +4036,7 @@ namespace rt
 {
 enum Op : uint8_t
 {
-	OpFilter, OpSemi, OpMask, OpWindow, OpFrameIs3D, OpReplayFrame, OpReplaySteps, OpReplayObject, OpTriangles, OpWorldDraw, OpWorldSky, OpWorldQuads, OpFog, OpSceneWhole, OpWorldLights, OpGlows, OpTint, OpModulation, OpFill, OpCopy, OpFlatTri, OpGouraudTri, OpTexTri, OpShadedTexTri,
+	OpFilter, OpSemi, OpMask, OpWindow, OpFrameIs3D, OpTriangles, OpWorldDraw, OpWorldSky, OpWorldQuads, OpFog, OpSceneWhole, OpWorldLights, OpGlows, OpTint, OpModulation, OpFill, OpCopy, OpFlatTri, OpGouraudTri, OpTexTri, OpShadedTexTri,
 	OpFlatRect, OpTexRect, OpTexRectScaled, OpLine, OpShadedLine, OpVramWrite, OpTransferIn, OpArea, OpPresentVram,
 	OpPresentCpu, OpPresentBlank, OpCall, OpInit, OpTriDepth, OpPrecise
 };
@@ -4576,20 +4180,6 @@ void run(const std::vector<uint8_t>& batch)
 		case OpMask: { const I2 a = get<I2>(p); bSetMask(a.a, a.b); break; }
 		case OpWindow: bSetWindow(get<uint32_t>(p)); break;
 		case OpFrameIs3D: { const I4 a = get<I4>(p); g.frameIs3D = a.a != 0; break; }
-		case OpReplayFrame:
-		{
-			const deadstation::replay::Frame a = get<deadstation::replay::Frame>(p);
-			g.replayLatest = a;
-			g.replayPending = a.valid;
-			if (!a.valid)
-				g.replayRecording = g.replayNewest = g.replayStepsFor = -1;
-			break;
-		}
-		case OpReplaySteps:
-			g.replaySteps = get<deadstation::replay::Steps>(p);
-			g.replayStepsFor = g.replayNewest;
-			break;
-		case OpReplayObject: { const I4 a = get<I4>(p); g.replayObject = a.a; break; }
 		case OpTriangles:
 		{
 			const I4 a = get<I4>(p);
@@ -4756,9 +4346,6 @@ void start()
 	if (on || !g.ready)
 		return;
 	blockedNs = 0;
-	const char *env = getenv("DEADSTATION_GPU_THREAD");
-	if (env != nullptr && strcmp(env, "0") == 0)
-		return;
 	mirror.assign((size_t)VramW * VramH, 0);
 	if (g.cpu != nullptr)
 		memcpy(mirror.data(), g.cpu, mirror.size() * 2);
@@ -5200,42 +4787,6 @@ extern "C" void deadstation_scene_perspective(int on)
 	fFrameIs3D(on);
 }
 
-extern "C" void deadstation_replay_frame(const deadstation::replay::Frame *frame)
-{
-	deadstation::replay::Frame none {};
-	const deadstation::replay::Frame& f = frame != nullptr ? *frame : none;
-	if (rt::on)
-		rt::put(rt::OpReplayFrame, f);
-	else
-	{
-		g.replayLatest = f;
-		g.replayPending = f.valid;
-	}
-}
-extern "C" void deadstation_replay_steps(const deadstation::replay::Steps *steps)
-{
-	if (rt::on)
-		rt::put(rt::OpReplaySteps, *steps);
-	else
-	{
-		g.replaySteps = *steps;
-		g.replayStepsFor = g.replayNewest;
-	}
-}
-extern "C" void deadstation_replay_object(int object)
-{
-	if (rt::on)
-		rt::put(rt::OpReplayObject, rt::I4 { object, 0, 0, 0 });
-	else
-		g.replayObject = object;
-}
-extern "C" unsigned deadstation_replay_take_count(void)
-{
-	const unsigned n = g.replayFrames;
-	g.replayFrames = 0;
-	return n;
-}
-
 extern "C" void deadstation_tint(int r, int g, int b)
 {
 	if (rt::on)
@@ -5260,10 +4811,6 @@ static void putGlows(const DeadstationGlow *glows, size_t count, int mode)
 extern "C" void deadstation_glows(const DeadstationGlow *glows, size_t count)
 {
 	putGlows(glows, count, 0);
-}
-extern "C" void deadstation_veil(const DeadstationGlow *glows, size_t count)
-{
-	putGlows(glows, count, 1);
 }
 extern "C" void deadstation_shadows(const DeadstationGlow *polygons, size_t count, int darken)
 {

@@ -5,13 +5,10 @@
 #pragma once
 #include "panel.h"
 
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 // Something a module draws with each frame, over what the game drew: its own passes before the frame, and its drawing in it. A module has one by giving deadstation_module_layer.
@@ -49,11 +46,9 @@ public:
 	enum class Format { RGB565, XRGB8888 };
 
 	~Video() { term(); }
-	// native: fb0 at the panel's size (1024 x 768); smooth: the frame filtered as it is scaled; the largest
-	// frame it takes (the emulator's: 1024 x 512; a recomp module's at 2x: up to 1280 x 1024)
-	// layered: pages with a depth attachment, for a layer (setLayer)
-	bool init(bool native, bool smooth, std::string& error, uint32_t maxWidth = 1024, uint32_t maxHeight = 512,
-			bool layered = false, uint32_t smallWidth = 640);
+	// fb0 at the screen's own size; smooth: the frame filtered as it is scaled; the largest frame it takes (a recomp
+	// module's VRAM at 2x: up to 1280 x 1024); layered: pages with a depth attachment, for a layer (setLayer)
+	bool init(bool smooth, std::string& error, uint32_t maxWidth = 1024, uint32_t maxHeight = 512, bool layered = false);
 	void term();
 	bool ready() const { return isReady; }
 	Panel& panel() { return screen; }
@@ -93,14 +88,10 @@ public:
 	// seconds spent waiting in frame() for a page (the panel, the GPU) since the last call
 	double takeWaited() { const double w = waited; waited = 0; return w; }
 
-	// Submissions on a thread of their own (a recomp module's host; before init): the driver's work for a submission (its
-	// kernel calls) off the caller's thread. Every submission to the queue then goes through submit, in order.
-	void setAsyncSubmit(bool on) { asyncSubmit = on; }
-	// cmds (ended) to the queue, fence signalled when done (reset by the caller); page >= 0: then shown (the panel)
+	// cmds (ended) to the queue, fence signalled when done (reset by the caller); page >= 0: then shown (the panel). Every
+	// submission to the queue goes through here, in order.
 	void submit(const vk::CommandBuffer *cmds, uint32_t count, vk::Fence fence, int page = -1);
-	// every submission made (none waiting for the thread)
-	void submitDrain();
-	// seconds spent in the driver's submit since the last call (on the submit thread when async)
+	// seconds spent in the driver's submit since the last call
 	double takeSubmitting();
 	// the GPU's seconds since the last call (DEADSTATION_PERF): the layer's own passes, the rest of the pages' commands
 	// (one page in TimedEvery timed, the sums scaled to all)
@@ -199,21 +190,7 @@ private:
 	Format lastFormat = Format::RGB565;
 	double waited = 0;
 	uint32_t lastPageGiven = 0;
-	// the submit thread (setAsyncSubmit)
-	struct SubmitJob
-	{
-		vk::CommandBuffer cmds[2];
-		uint32_t count;
-		vk::Fence fence;
-		int page;
-	};
-	bool asyncSubmit = false;
-	std::thread submitThread;
+	// (submit: the render thread's and the frames')
 	std::mutex submitMutex;
-	std::condition_variable submitChanged;
-	std::deque<SubmitJob> submitJobs;
-	bool submitStop = false;
 	double submitting = 0;
-	void submitNow(const SubmitJob& job);
-	void submitLoop();
 };

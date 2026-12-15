@@ -6,7 +6,6 @@
 #include "host_link.h"
 #include "log.h"
 #include "psx_gpu.h"
-#include "replay.h"
 #include "video.h"
 
 #include <SDL.h>
@@ -290,7 +289,6 @@ void hostTeardown()
 	psx_gpu_stop();
 	if (video.ready())
 	{
-		video.submitDrain();
 		video.gpuDevice().device.waitIdle();
 	}
 	psx_gpu_release();
@@ -330,12 +328,11 @@ __attribute__((constructor)) void brickStart()
 {
 	atexit(logExit);
 	moduleClockOk = pthread_getcpuclockid(pthread_self(), &moduleClock) == 0;
-	// GTE positions and depths for the GPU's triangles (psx_gpu.cpp: its native scene, on unless DEADSTATION_SCENE=0, and
-	// DEADSTATION_GPU_DEPTH=1): PSXRecomp's geometry correction tracks each projected corner to the triangles that use it
-	// (read before main)
+	// GTE positions and depths for the GPU's triangles (psx_gpu.cpp: its native scene, on unless DEADSTATION_SCENE=0):
+	// PSXRecomp's geometry correction tracks each projected corner to the triangles that use it (read before main)
 	{
-		const char *depth = getenv("DEADSTATION_GPU_DEPTH"), *scene = getenv("DEADSTATION_SCENE");
-		if ((depth != nullptr && strcmp(depth, "1") == 0) || scene == nullptr || strcmp(scene, "0") != 0)
+		const char *scene = getenv("DEADSTATION_SCENE");
+		if (scene == nullptr || strcmp(scene, "0") != 0)
 			setenv("PSX_GEOMETRY_CORRECTION", "1", 0);
 	}
 	setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -402,24 +399,17 @@ Video& hostVideo()
 			}
 		}
 		// the handheld's largest: fb0 at the screen's own size (the Brick's 1024 x 768, an H700's), the runtime's VRAM at twice the
-		// PlayStation's (host_link.cpp), whatever an earlier module version's Resolution setting kept. DEADSTATION_RESOLUTION=640 or
-		// 320 (tests, the Brick): that, at 4:3, the display engine scaling it up.
-		const char *res = getenv("DEADSTATION_RESOLUTION");
-		const bool small = deadstation::device::brick() && res != nullptr && (strcmp(res, "640") == 0 || strcmp(res, "320") == 0);
+		// PlayStation's (host_link.cpp), whatever an earlier module version's Resolution setting kept
 		std::string error;
 		moduleLayer = deadstation_module_layer != nullptr ? deadstation_module_layer() : nullptr;
 		const bool layered = moduleLayer != nullptr;
 		// frames up to 1280 x 1024: the runtime's internal resolution at 2x (PSX_INTERNAL_RESOLUTION, run.sh)
-		// DEADSTATION_ASYNC_SUBMIT (comparisons): the driver's submissions on a thread of their own. Off: PowerVR's driver
-		// holds one lock per process across a submission, so the module's other Vulkan calls wait for it anyway.
-		video.setAsyncSubmit(getenv("DEADSTATION_ASYNC_SUBMIT") != nullptr);
-		const bool ready = video.init(!small, true, error, 1280, 1024, layered, small && strcmp(res, "320") == 0 ? 320 : 640);
+		const bool ready = video.init(true, error, 1280, 1024, layered);
 		if (ready)
 			atexit(hostTeardown);
-		// the panel at the game's rate (Panel::matchRate), the frames paced at the panel's own (DEADSTATION_PANEL_PACING=0: neither, the PlayStation's 59.94 Hz, a frame repeated
-		// every few seconds on this panel). Exactly its rate: any faster and the game itself runs fast, with frames never shown
-		const char *pacing = getenv("DEADSTATION_PANEL_PACING");
-		if (ready && (pacing == nullptr || strcmp(pacing, "0") != 0))
+		// the panel at the game's rate (Panel::matchRate), the frames paced at the panel's own. Exactly its rate: any faster and
+		// the game itself runs fast, with frames never shown
+		if (ready)
 		{
 			video.panel().matchRate(GameRate);
 			deadstation_frame_period_ms = 1000.0 / video.panel().refreshRate();
@@ -498,11 +488,10 @@ void hostFrameShown(int width, int height, bool newFrame)
 			const uint64_t guest = psx_cycle_count;
 			const uint32_t built = deadstation_game_frames;
 			DS_LOG("recomp perf: the game ran %.1f frames/s, drew %.1f (%.1f shown), longest gap %.1f ms, waiting for a page %.1f ms a frame, "
-					"submitting %.1f ms a frame, %dx%d; the module's thread %.0f%% of a core; guest speed %.1f%%; %u in-between frames", (built - perfBuiltLast) / span,
+					"submitting %.1f ms a frame, %dx%d; the module's thread %.0f%% of a core; guest speed %.1f%%", (built - perfBuiltLast) / span,
 					perfGameFrames / span, perfFrames / span, perfLongest * 1000,
 					perfPresenting * 1000 / perfFrames, perfSubmitting * 1000 / perfFrames, width, height,
-					(cpu - moduleCpuLast) * 100 / span, guestCyclesLast ? (double)(guest - guestCyclesLast) / (33868800.0 * span) * 100 : 0.0,
-					deadstation_replay_take_count());
+					(cpu - moduleCpuLast) * 100 / span, guestCyclesLast ? (double)(guest - guestCyclesLast) / (33868800.0 * span) * 100 : 0.0);
 			moduleCpuLast = cpu;
 			guestCyclesLast = guest;
 			perfBuiltLast = built;

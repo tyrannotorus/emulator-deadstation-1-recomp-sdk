@@ -112,7 +112,7 @@ vk::UniquePipeline Video::makePipeline(const uint32_t *vert, size_t vertSize, co
 	return device->createGraphicsPipelineUnique(nullptr, info).value;
 }
 
-bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth, uint32_t maxHeight, bool layered, uint32_t smallWidth)
+bool Video::init(bool smooth, std::string& error, uint32_t maxWidth, uint32_t maxHeight, bool layered)
 {
 	TexWidth = maxWidth;
 	TexHeight = maxHeight;
@@ -206,7 +206,7 @@ bool Video::init(bool native, bool smooth, std::string& error, uint32_t maxWidth
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 		queue = device->getQueue(queueFamily, 0);
 
-		if (!screen.init(*device, native, error, smallWidth))
+		if (!screen.init(*device, error))
 			return false;
 		const vk::Extent2D extent = screen.extent();
 		const uint32_t pageCount = screen.pageCount();
@@ -405,64 +405,17 @@ void Video::again()
 		draw(lastWidth, lastHeight, lastFormat, true);
 }
 
-void Video::submitNow(const SubmitJob& job)
+void Video::submit(const vk::CommandBuffer *cmds, uint32_t count, vk::Fence fence, int page)
 {
 	const auto from = std::chrono::steady_clock::now();
-	queue.submit(vk::SubmitInfo(nullptr, nullptr, vk::ArrayProxyNoTemporaries<const vk::CommandBuffer>(job.count, job.cmds)), job.fence);
+	queue.submit(vk::SubmitInfo(nullptr, nullptr, vk::ArrayProxyNoTemporaries<const vk::CommandBuffer>(count, cmds)), fence);
 	const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count();
 	if (took > 0.05)
 		DS_LOG("video: a submission took %.0f ms", took * 1000.0);
-	if (job.page >= 0)
-		screen.queue((uint32_t)job.page, job.fence);
+	if (page >= 0)
+		screen.queue((uint32_t)page, fence);
 	std::lock_guard<std::mutex> lock(submitMutex);
 	submitting += took;
-}
-
-void Video::submitLoop()
-{
-	for (;;)
-	{
-		SubmitJob job;
-		{
-			std::unique_lock<std::mutex> lock(submitMutex);
-			submitChanged.wait(lock, [this] { return submitStop || !submitJobs.empty(); });
-			if (submitJobs.empty())
-				return;
-			job = submitJobs.front();
-		}
-		submitNow(job);
-		{
-			std::lock_guard<std::mutex> lock(submitMutex);
-			submitJobs.pop_front();
-		}
-		submitChanged.notify_all();
-	}
-}
-
-void Video::submit(const vk::CommandBuffer *cmds, uint32_t count, vk::Fence fence, int page)
-{
-	SubmitJob job = { { cmds[0], count > 1 ? cmds[1] : vk::CommandBuffer() }, count, fence, page };
-	if (!asyncSubmit)
-	{
-		submitNow(job);
-		return;
-	}
-	{
-		std::lock_guard<std::mutex> lock(submitMutex);
-		if (!submitThread.joinable())
-		{
-			submitStop = false;
-			submitThread = std::thread([this] { submitLoop(); });
-		}
-		submitJobs.push_back(job);
-	}
-	submitChanged.notify_all();
-}
-
-void Video::submitDrain()
-{
-	std::unique_lock<std::mutex> lock(submitMutex);
-	submitChanged.wait(lock, [this] { return submitJobs.empty(); });
 }
 
 double Video::takeSubmitting()
@@ -510,8 +463,6 @@ vk::Fence Video::draw(unsigned width, unsigned height, Format format, bool uploa
 	lastPageGiven = i;
 	Page& p = pages[i];
 	const auto waitFrom = std::chrono::steady_clock::now();
-	// the frames handed to the submit thread first (the panel counts only those queued to it)
-	submitDrain();
 	screen.waitWritable(i);
 	screen.waitDrawn(i);
 	waited += std::chrono::duration<double>(std::chrono::steady_clock::now() - waitFrom).count();
@@ -720,15 +671,6 @@ void Video::term()
 	if (!device)
 		return;
 	isReady = false;
-	if (submitThread.joinable())
-	{
-		{
-			std::lock_guard<std::mutex> lock(submitMutex);
-			submitStop = true;
-		}
-		submitChanged.notify_all();
-		submitThread.join();
-	}
 	screen.drain();
 	device->waitIdle();
 	screen.term();

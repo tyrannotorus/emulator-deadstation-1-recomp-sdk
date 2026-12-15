@@ -30,7 +30,7 @@ struct FbDmabuf
 constexpr unsigned long FBIOGET_DMABUF = _IOR('F', 0x21, FbDmabuf);
 }
 
-bool Panel::init(vk::Device device, bool native, std::string& error, uint32_t smallWidth)
+bool Panel::init(vk::Device device, std::string& error)
 {
 	this->device = device;
 	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
@@ -71,11 +71,9 @@ bool Panel::init(vk::Device device, bool native, std::string& error, uint32_t sm
 	const double hz = var.pixclock != 0 ? 1e12 / (var.pixclock * line * rows) : 60.0;
 	refresh = hz >= 30 && hz <= 120 ? (float)hz : 60.f;
 
-	// the Brick: smallWidth at 4:3 (640 x 480 unless told), scaled by the display engine, unless native. An H700: the
-	// screen's own size, NextUI's (a 4:3 mode would be stretched to an RG SP's 3:2; the picture is 4:3 in it, picture()),
-	// its mode's height only raised to all of fb0's pages, showing NextUI's page until the first frame
+	// the screen's own size, NextUI's (a 4:3 mode would be stretched to an RG SP's 3:2; the picture is 4:3 in it, picture()).
+	// An H700: its mode's height only raised to all of fb0's pages, showing NextUI's page until the first frame
 	mode = var;
-	const uint32_t smallHeight = smallWidth * 3 / 4;
 	if (deadstation::device::h700())
 	{
 		mode.yres_virtual = fix.line_length != 0 ? fix.smem_len / fix.line_length : var.yres_virtual;
@@ -83,21 +81,6 @@ bool Panel::init(vk::Device device, bool native, std::string& error, uint32_t sm
 				|| ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || mode.xres != var.xres || mode.yres != var.yres)
 		{
 			DS_LOG("panel: fb0's height not raised to all of its pages");
-			restoreMode();
-			mode = var;
-			ioctl(fd, FBIOGET_FSCREENINFO, &fix);
-		}
-	}
-	else if (!native && var.xres >= smallWidth && var.yres >= smallHeight)
-	{
-		mode.xres = smallWidth;
-		mode.yres = smallHeight;
-		mode.xres_virtual = smallWidth;
-		mode.xoffset = mode.yoffset = 0;
-		if (ioctl(fd, FBIOPUT_VSCREENINFO, &mode) != 0 || ioctl(fd, FBIOGET_VSCREENINFO, &mode) != 0
-				|| ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || mode.xres != smallWidth || mode.yres != smallHeight)
-		{
-			DS_LOG("fb0 cannot be %u x %u, the panel's size then", smallWidth, smallHeight);
 			restoreMode();
 			mode = var;
 			ioctl(fd, FBIOGET_FSCREENINFO, &fix);

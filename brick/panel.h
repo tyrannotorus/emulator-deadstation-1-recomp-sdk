@@ -30,9 +30,8 @@ public:
 
 	~Panel() { term(); }
 	// false, with the reason in error, without fb0 or its import
-	// The Brick: native: fb0 at the panel's own size (1024 x 768), else smallWidth at 4:3 scaled by the display engine. An
-	// H700: the screen's own size, native and smallWidth unused.
-	bool init(vk::Device device, bool native, std::string& error, uint32_t smallWidth = 640);
+	// fb0 at the screen's own size (the Brick's 1024 x 768, an H700's)
+	bool init(vk::Device device, std::string& error);
 	void term();
 	uint32_t pageCount() const { return pages; }
 	// the panel at an NTSC game's rate until term: false, with the reason in the log, if it can't be. The Brick: 789
@@ -42,7 +41,6 @@ public:
 	static void restoreLeftRate();
 
 	vk::Extent2D extent() const { return { mode.xres, mode.yres }; }
-	bool nativeMode() const { return mode.xres == var.xres && mode.yres == var.yres; }	// frames at the screen's own size
 	// the PlayStation's picture in a page: 4:3, centred (the whole page on the Brick and the RG40XXH; on an RG SP's 720 x 480,
 	// 640 x 480 with black either side)
 	vk::Rect2D picture() const;

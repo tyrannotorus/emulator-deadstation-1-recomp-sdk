@@ -274,26 +274,6 @@ void commands()
 	}
 }
 
-// fb0 in NextUI's own mode, with the frame on the screen scaled up to it: the menu is drawn at the panel's size, over that
-bool toPanelSize(Video& video)
-{
-	if (video.panel().nativeMode())
-		return false;
-	std::vector<uint8_t> rgb;
-	int w = 0, h = 0, width = 0, height = 0;
-	if (!video.panel().readShown(rgb, w, h) || !video.panel().beginPictures(width, height))
-		return false;
-	std::vector<uint32_t> bgra((size_t)width * height);
-	for (int y = 0; y < height; y++)
-		for (int x = 0; x < width; x++)
-		{
-			const uint8_t *p = &rgb[((size_t)(y * h / height) * w + x * w / width) * 3];
-			bgra[(size_t)y * width + x] = 0xff000000u | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
-		}
-	video.panel().showPicture(bgra.data());
-	return true;
-}
-
 // until resume: the guest held, the screen Deadstation's
 void hold()
 {
@@ -301,7 +281,6 @@ void hold()
 	psx_gpu_idle();
 	Video& video = hostVideo();
 	video.panel().drain();
-	const bool pictures = toPanelSize(video);
 	hostMotorOff();
 	psx_host_audio_hold(1);
 	say("paused");
@@ -313,8 +292,6 @@ void hold()
 			commands();
 	}
 	resumeWanted = false;
-	if (pictures)
-		video.panel().endPictures(Panel::After::LastFrame);
 	if (inputChanged)
 	{
 		inputChanged = false;
