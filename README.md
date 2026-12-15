@@ -19,14 +19,58 @@ this SDK's patches by `tools/prepare-psxrecomp.sh`.
    module only for those discs.
 4. **Whatever a module lets the player choose is a setting declared in its manifest,** shown in Options.
 
-## What's generic here, and what's the game's
+## The standard: what every module gets
 
-This SDK helps make a recomp. It holds nothing of any one game: a game's lights, moods, menus and fixes are its module's, in its plugin. Where a module needs to draw in its own way, it brings its own
-shaders and code, and the SDK gives it the place to put them:
+This SDK helps make a recomp and gives every recomp the same standard functionality. It holds nothing of any one game: no
+game's addresses, data, lights, moods, menus or fixes, and no word for one game's things. A module may expect:
 
-- `deadstation_module_layer` (`brick/video.h`): a `VideoLayer` of its own, drawn with each frame over what the game drew.
-- `deadstation_world_shaders`, `deadstation_world_numbers` (`brick/native_draw.h`): its own shaders for a world mesh, and numbers for them each frame.
-- `deadstation_module_shaders`, `deadstation_module_sources` (`brick/brick.cmake`): how its CMakeLists.txt builds them.
+- **Making it:** `tools/new-module.sh` from a disc (below), one CMake call for its build (`deadstation_module`, `module.cmake`),
+  `tools/build-module.sh` and `tools/pack-module.sh`, the toolchain, PSXRecomp at its pin with this SDK's patches, and the tools
+  to develop it on a PC (below).
+- **The port layer:** Deadstation's link (pause, resume, quit, settings, controls; `brick/host_link.cpp`), the handheld
+  (`$PLATFORM`), the panel, the picture's size and place on every screen (4:3, the SDK's alone), the pace, sound, pads (a
+  DualShock on sticks, rumble), logs, `DEADSTATION_PERF`'s line, profiles (`DEADSTATION_PROFILE`) and crash logs.
+- **The PlayStation's libraries as host code** (`brick/psx_sdk.h`), for any game that links them, given that game's addresses:
+  the library functions replaced at their entries, so they no longer drive the simulated hardware.
+
+  | Library | What | Switch |
+  |---|---|---|
+  | LIBGPU | `DrawOTag`, `LoadImage`, `MoveImage`: straight to the GPU, no DMA | `drawotag`, `loadimage`, `moveimage` |
+  | LIBETC | `VSync`'s wait taken straight to the blank; `VSync(-1)` from the counter | `vsync`, `vsyncquery` |
+  | LIBPAD | PsyQ 4.x's `PadInitDirect` family: the pads written each blank, no serial port | `pad` |
+  | LIBDS, LIBCD's stream | file search, reads, XA audio into the SPU's CD input, a movie's sectors into `StSetRing`'s ring, on a disc thread | `disc` |
+  | LIBGTE | `MulMatrix0`, `SquareRoot0`, `VectorNormal(S)`: the same integers without the GTE | `gtemath` |
+
+  With them: batch reads from the disc image on the disc thread (`psx_disc_reads`), a pad's reply as the libraries leave it
+  (`psx_pad_reply`), the module's own work each blank (`everyBlank`: PSXRecomp takes one blank callback a plugin, and the
+  SDK's is it), and hooks round `DrawOTag` for a module that draws its frame itself.
+- **Native drawing,** named for what it does (`brick/native_draw.h`): the PlayStation's GPU in Vulkan at the picture's size;
+  triangles and glows with true depth, shadows, flat and depth-only polygons; a static mesh on the GPU in cells, drawn with a
+  camera in a vertex shader, with animated texels and quads; a sky mesh; fog; a tint over the scene; a scene not in
+  perspective; each triangle's packet address (`psx_gpu_triangle_source_hook`). A module's own shaders for the mesh
+  (`deadstation_world_shaders`, `deadstation_world_numbers`) and its own layer over each frame (`deadstation_module_layer`,
+  `brick/video.h`), built by `deadstation_module`'s `SHADERS` and `VULKAN_SOURCES`.
+- **Frame-loop services for 60** (`brick/frame.h`): the game's frames counted at its frame end (`deadstation_game_frames`, what
+  Show FPS and the perf line count: never presents), its waits taken straight to the next blank or interrupt
+  (`deadstation_to_blank`, `deadstation_to_interrupt`), real time kept against the panel's period (`deadstation::RealTime`),
+  and a logic-only step not presented (`deadstation_no_present`).
+- **Guest memory and the GTE's helpers** (`brick/guest.h`, `brick/gte.h`).
+
+Every replacement has its switch, for comparisons: `DEADSTATION_SDK_OFF=name,...` leaves those as the game's (a module's own
+replacements go by `psx_sdk_off` too), and `DEADSTATION_SDK=emulated` leaves all of them. `DEADSTATION_CAPTURE=FILE` writes the
+code the game loads, every 5 s, for its overlays; `DEADSTATION_RAM_DUMP=FILE` the RAM.
+
+## What a module brings
+
+What one game is, and nothing else: its addresses (`PsxSdkAddresses`, from `tools/find-psyq.py` or found by hand, and said
+which), its data formats, how its world and models become meshes, its lights, moods, weather and effects, its logic-rate
+changes, its settings and its shaders; its overlays captured, if it loads code. Anything a second game could use is the
+SDK's. The line, tested by reading and by grep:
+
+- no game or genre words in the SDK;
+- no SDK API that no module calls;
+- no PlayStation library code in a module (it gives addresses);
+- no near-duplicate helper in two modules (it moves here).
 
 ## Handhelds
 
@@ -58,8 +102,8 @@ store.json          what its page in the Recomp Store says
 README.md           short: the game, Supported Formats, Features, Files, Building, Credits
 game.toml           the game: its disc, boot file, runtime settings (PSXRecomp)
 seeds/              the functions the translation starts from
-CMakeLists.txt      the module's build, on psxrecomp_add_game_runtime and brick/brick.cmake
-src/plugin.cpp      native code replacing the game's libraries, and the module's hooks (game.toml's mod_function_entry_funcs)
+CMakeLists.txt      the module's build: deadstation_module (module.cmake)
+src/plugin.cpp      the game's own: its library addresses for the SDK, and its hooks (game.toml's mod_function_entry_funcs)
 mods/preloaded/     the plugin's package, which turns it on
 pipelines.keys      optional: the GPU pipelines it draws, built ahead of use
 sdk/                this repository, a submodule
@@ -78,7 +122,7 @@ exec = My_Game_recomp_module      the executable, beside the manifest
 needs = 1.1.0             the oldest Deadstation it runs under: the store offers it to no older one (1.1.0 for an H700)
 platform = tg5040, h700   the handhelds it plays on, by NextUI's $PLATFORM (none: tg5040 only)
 disc = 0123abcd...        each disc it plays: the SHA-1 its CHD's header records (one line each)
-setting = gui | Fight GUI | show=Show, hide=Hide | show | What its row says when selected
+setting = hud | HUD | show=Show, hide=Hide | show | What its row says when selected
                           each setting: key | name | value=label, ... | default | description, if any
 setting.h700 = ...        a setting on that handheld only, in place of a plain one with its key (control.<platform> the same)
 ```
@@ -138,6 +182,22 @@ Any error of a module's ends its run: it cannot start, it crashes, it exits with
 error with one button, `A TRY EMULATOR CORE`. The game's core becomes the emulator and the game starts again in it. The player can switch back in Options,
 and update or delete the module in the Recomp Store.
 
+## Making a module
+
+In a new folder with this SDK in `sdk/` (a clone, or the module's submodule), from your own disc:
+
+```
+sdk/tools/new-module.sh "/path/to/My Game (USA).chd" --name "My Game" --players 2 --publisher "Its maker" --year 1998
+```
+
+It stages the disc (`disc/`), and makes what the module starts from, to be edited: `game.toml` from PSXRecomp's probe of the
+disc, `seeds/` from the boot EXE's calls, `module.cfg` (the disc's SHA-1 from the CHD header), `store.json`, a README, the
+plugin's package (`mods/preloaded`), `CMakeLists.txt`, and `src/plugin.cpp` calling the SDK's library install at the
+addresses `tools/find-psyq.py` finds in the EXE (and `game.toml` hooking them). The finder matches masked signatures of
+the library versions it has learned (`tools/psyq/signatures.json`); where the game's libraries are another version it says
+what it didn't find, and those are listed by hand, as the plugin should say. `find-psyq.py learn` adds a game's known
+addresses to it.
+
 ## Building a module
 
 From the module's repository, with your own disc. Fetch PSXRecomp's submodule, never recursively: everything a build needs is at its pin, and its nested
@@ -153,9 +213,25 @@ sdk/tools/pack-module.sh
 
 `build-module.sh` makes `build-brick/<id>/`, what Deadstation installs: one build for both handhelds (NextUI's toolchain is theirs alike). `pack-module.sh` makes the tarball for its release. The toolchain needs
 `docker pull ghcr.io/loveretro/tg5040-toolchain:latest` first. On the host: clang, lld, gcc, CMake, Ninja, Python 3, bubblewrap, SDL3, `vulkan-headers` and `glslang`.
+PSXRecomp's build warns that its BIOS's generated C is stale against the translator: the SDK's patches change the
+translator, not that C, and a build uses the C as it is, so the warning stays.
 
-A game that loads code from its disc as it plays needs its overlays captured first: PSXRecomp's tools play the game and write `overlays/overlay_captures.json`,
+A game that loads code from its disc as it plays needs its overlays captured: run it with `DEADSTATION_CAPTURE=FILE` (on the
+handheld or the PC build) through everything it loads, then `sdk/tools/merge_captures.py FILE overlays/overlay_captures.json`,
 which `build-module.sh` bakes in. That file holds the game's code: never in git.
+
+## Developing on a PC
+
+After `build-module.sh` has made the game's C, from the module's folder:
+
+```
+sdk/tools/build-pc.sh               the PC build (build-brick/host/module): the port layer's calls do nothing, the runtime draws
+sdk/tools/run-pc.sh                 run it headless in the network sandbox, PSXRecomp's debug server on its 127.0.0.1:4370
+sdk/tools/dbg ping                  a debug command (psxdbg.py), in that sandbox; sdk/tools/ns runs anything there
+sdk/tools/ns python3 sdk/tools/route.py ...    input routes and shots; frames.py frame-exact shots, gp0.py a frame's GPU commands
+sdk/tools/mips.py 80010000 80010100            disassembly from game.toml's EXE (or --ram a dump), names from symbols/*.tsv
+sdk/tools/find-psyq.py disc/SLUS_123.45        the SDK's library functions in an EXE
+```
 
 ## Getting listed
 
