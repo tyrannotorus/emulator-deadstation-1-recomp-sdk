@@ -368,6 +368,19 @@ Video& hostVideo()
 		sa.sa_sigaction = onSegv;
 		sa.sa_flags = SA_SIGINFO;
 		sigaction(SIGSEGV, &sa, &previousSegv);
+		// An H700's motor off, in case an earlier run left it on, and again if this one's told to end by a signal (the
+		// host's last resort, or Deadstation itself gone): it stays as it's left.
+		if (deadstation::device::h700())
+		{
+			motorSwitch(false);
+			struct sigaction st = {};
+			st.sa_handler = [](int sig) {
+				motorSwitch(false);
+				signal(sig, SIG_DFL);
+				raise(sig);
+			};
+			sigaction(SIGTERM, &st, nullptr);
+		}
 		// Every interrupt on this device lands on core 0 (the SD card, Wi-Fi, the display, the GPU): the game's threads, all started from here on, keep to the other three.
 		if (sysconf(_SC_NPROCESSORS_ONLN) >= 4)
 		{
