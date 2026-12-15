@@ -582,7 +582,7 @@ bool psx_disc_reads_busy()
 
 namespace deadstation::libs
 {
-bool discInstalled = false;
+static bool discInstalled = false;
 
 void installDisc(const char *id, const PsxSdkAddresses& a)
 {
@@ -617,7 +617,7 @@ void installDisc(const char *id, const PsxSdkAddresses& a)
 	filter(ds.readyCallback, dsReadyCallback);
 	filter(ds.dataCallback, dsDataCallback);
 	filter(a.stream.getNext, stGetNext);
-	discInstalled = true;
+	discInstalled = ds.init != 0 || a.stream.getNext != 0;
 }
 
 // each vertical blank: a batch read's data into RAM, and the sectors the drive would have reached
