@@ -1,0 +1,21 @@
+--- a/runtime/src/main.cpp
++++ b/runtime/src/main.cpp
+@@ -3577,6 +3577,18 @@
+         const float g = (float)vol / 100.0f;
+         sdl_audio_gain_ramp(out, frames, g, g);
+     }
++    /* Local patch 0039: PSX_AUDIO_CAPTURE=FILE (a dev's tool): the speaker's blocks as it plays them, appended to FILE,
++     * 16-bit stereo at the rate logged as the sound opens; flushed every 32 blocks */
++    static FILE* capture = []() -> FILE* {
++        const char* path = std::getenv("PSX_AUDIO_CAPTURE");
++        return path != nullptr && path[0] != 0 ? std::fopen(path, "wb") : nullptr;
++    }();
++    static unsigned captured = 0;
++    if (capture != nullptr) {
++        std::fwrite(out, 2 * sizeof(int16_t), (size_t)frames, capture);
++        if (++captured % 32 == 0)
++            std::fflush(capture);
++    }
+ }
+ 
+ static void sdl_audio_pump(bool discard_output = false) {
