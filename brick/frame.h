@@ -22,6 +22,10 @@ extern int deadstation_no_present;
 void deadstation_to_blank();
 // The same to whichever comes first, the next blank or the next root counter interrupt (a frame that ends on a timer)
 void deadstation_to_interrupt();
+// The same to whichever comes first, the next blank or any device's next interrupt it can take (the root counters', the
+// drive's, DMA's, the serial port's): for a wait that polls for what an interrupt's handler sets (a TestEvent loop), its
+// time in one step. Nothing while an interrupt is pending.
+void deadstation_to_next_interrupt();
 
 namespace deadstation
 {
