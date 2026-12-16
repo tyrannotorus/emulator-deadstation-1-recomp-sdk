@@ -7,6 +7,7 @@
 // drawotag, loadimage, moveimage, vsync (VSync's wait), vsyncquery (VSync(-1)), pad (LIBPAD), disc (LIBCD, LIBDS and
 // the stream), gtemath (LIBGTE).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 // LIBDS (PsyQ's drive as a queue of commands), each function's entry. None of them reaches the drive model, which
@@ -86,10 +87,16 @@ struct PsxSdkAddresses
 	// The module's own work each vertical blank, after the SDK's (PSXRecomp takes one blank callback a plugin, silently refusing
 	// a second: the SDK's is it)
 	void (*everyBlank)() = nullptr;
+	// A game of several executables loaded at the same addresses (a title, the game, an ending), each linking its own copy of the
+	// libraries: this set is the one whose executable is in RAM while the word at residentAt is residentWord (0: always)
+	uint32_t residentAt = 0, residentWord = 0;
 };
 
 // The libraries replaced, as the addresses say, and the SDK's blank callback registered
 void psx_sdk_install(const char *pluginId, const PsxSdkAddresses& addresses);
+// The same for a game of several executables, a set each (residentAt, residentWord): at each replaced function's entry, the
+// set of the executable in RAM. LIBPAD and the disc are the first set's.
+void psx_sdk_install(const char *pluginId, const PsxSdkAddresses *executables, size_t count);
 // The host code on (not DEADSTATION_SDK=emulated), and a name in DEADSTATION_SDK_OFF's list (whole names, comma-separated):
 // the switches a module's own replacements go by too
 bool psx_sdk_native();

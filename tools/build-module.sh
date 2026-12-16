@@ -34,13 +34,37 @@ fi
 # the game's C
 $SBX "$R/psxrecomp-game" --config "$MODULE/game.toml" > build-brick/generate.log
 
-# the captured overlays, baked into native code (the bake checks the translator against a codegen hash a configure for this
-# machine writes)
-if [ -f overlays/overlay_captures.json ]; then
+# the game's loaded code, baked into native code: what the disc says it loads (aot/overlays.json, PSXRecomp's profile of
+# verified images: docs/AOT_SHARDING.md), read from the disc and checked against it, and what runs captured
+# (overlays/overlay_captures.json). The bake checks the translator against a codegen hash a configure for this machine writes.
+OVERLAYS=
+if [ -f aot/overlays.json ]; then
+    rm -rf build-brick/aot
+    $SBX python3 "$SDK/psxrecomp/tools/aot_overlay_pipeline.py" extract --profile aot/overlays.json --game-toml game.toml \
+        --recompiler "$R/psxrecomp-game" --work-dir build-brick/aot > build-brick/aot.log
+    OVERLAYS="$(ls -d build-brick/aot/disc-aot-*/runtime-inputs)"
+fi
+[ -f overlays/overlay_captures.json ] && OVERLAYS="$OVERLAYS overlays/overlay_captures.json"
+if [ -n "$OVERLAYS" ]; then
+    python3 -I - build-brick/overlay_records.json $OVERLAYS <<'EOF'
+import json, sys
+from pathlib import Path
+records = []
+for source in map(Path, sys.argv[2:]):
+    for f in sorted(source.glob('*.json')) if source.is_dir() else [source]:
+        records += json.loads(f.read_text())
+Path(sys.argv[1]).write_text(json.dumps(records))
+EOF
     "$SDK/tools/build-pc.sh" --hash
-    $SBX python3 "$SDK/psxrecomp/tools/compile_overlays.py" --static --captures overlays/overlay_captures.json \
+    # baked again when what it's made from changed (the code, game.toml's hooks, the translator): the bake itself skips
+    # an existing generated/overlays_static.c
+    STAMP=$(cat build-brick/overlay_records.json game.toml "$R/psxrecomp-game" | sha256sum | cut -d' ' -f1)
+    FORCE=
+    [ "$(cat generated/overlays_static.stamp 2>/dev/null)" = "$STAMP" ] || FORCE=--force
+    $SBX python3 "$SDK/psxrecomp/tools/compile_overlays.py" --static --captures build-brick/overlay_records.json \
         --game-toml game.toml --recompiler "$R/psxrecomp-game" --runtime-include "$SDK/psxrecomp/runtime/include" \
-        --out-dir generated --gcc "$(command -v gcc)" --cps > build-brick/overlays.log
+        --out-dir generated --gcc "$(command -v gcc)" --cps $FORCE > build-brick/overlays.log
+    echo "$STAMP" > generated/overlays_static.stamp
 fi
 
 # the module, for the handheld: PSXRecomp's SDL2 backend (the sysroot's), CHD discs, the presenter (brick/brick.cmake);

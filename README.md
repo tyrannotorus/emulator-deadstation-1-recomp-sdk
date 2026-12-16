@@ -222,6 +222,13 @@ A game that loads code from its disc as it plays needs its overlays captured: ru
 handheld or the PC build) through everything it loads, then `sdk/tools/merge_captures.py FILE overlays/overlay_captures.json`,
 which `build-module.sh` bakes in. That file holds the game's code: never in git.
 
+Code the disc holds as files can be read from it instead of captured: `aot/overlays.json` (PSXRecomp's
+`tools/aot_overlay_pipeline.py` profile, "psxrecomp AOT methods v1": a `psx_exe` image per executable, `fixed_address_extents`
+for code at a known offset in a data file) is extracted from the disc by `build-module.sh`, merged with any captures, and
+baked the same way, again whenever it or `game.toml`'s hooks change. A game of several executables loaded at the same
+addresses gives `psx_sdk_install` a set of library addresses for each (`residentAt`, `residentWord`: a word only that
+executable holds there).
+
 ## Developing on a PC
 
 After `build-module.sh` has made the game's C, from the module's folder:

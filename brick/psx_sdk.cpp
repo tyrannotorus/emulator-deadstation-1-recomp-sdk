@@ -22,6 +22,7 @@
 #include "mod_plugins.h"
 
 #include <algorithm>
+#include <vector>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,27 @@ extern uint64_t g_dirty_ram_insns_run;
 namespace
 {
 PsxSdkAddresses sdk;
+// Several executables loaded at the same addresses, each its own set: the one in RAM now (residentAt holds residentWord), or
+// the only one. A function's static: a module installs from its own static constructor, which can run before this file's.
+std::vector<PsxSdkAddresses>& executableSets()
+{
+	static std::vector<PsxSdkAddresses> sets;
+	return sets;
+}
+bool resident(const PsxSdkAddresses& s)
+{
+	return s.residentAt == 0 || psx_mod_read_word(s.residentAt) == s.residentWord;
+}
+bool chooseResident()
+{
+	for (const PsxSdkAddresses& s : executableSets())
+		if (resident(s))
+		{
+			sdk = s;
+			return true;
+		}
+	return false;
+}
 
 uint16_t half(uint32_t a) { return psx_mod_read_half(a); }
 // the GTE's IR registers' saturation
@@ -246,6 +268,8 @@ void captureTick()
 // the SDK's vertical blank, then the module's
 void onBlank()
 {
+	if (executableSets().size() > 1)
+		chooseResident();
 	if (padsNative)
 		writePads();
 	if (captureTo != nullptr)
@@ -344,30 +368,85 @@ void psx_pad_none(uint32_t buffer)
 	psx_mod_write_byte(buffer + 1, 0x00);
 }
 
+namespace
+{
+// The library functions the SDK replaces: each one's address in a set, the switch that leaves it the game's, and the host code
+struct Replacement
+{
+	uint32_t (*at)(const PsxSdkAddresses&);
+	const char *off;
+	PSXModFunctionFilterCallback with;
+	bool (*wanted)(const PsxSdkAddresses&);
+};
+bool always(const PsxSdkAddresses&) { return true; }
+bool withCounter(const PsxSdkAddresses& s) { return s.vsyncCounter != 0; }
+bool withSquareRoots(const PsxSdkAddresses& s) { return s.gte.squareRootTable != 0; }
+bool withInverseRoots(const PsxSdkAddresses& s) { return s.gte.inverseRootTable != 0; }
+#define DS_AT(field) [](const PsxSdkAddresses& s) { return s.field; }
+const Replacement replacements[] = {
+	{ DS_AT(drawOTag), "drawotag", onDrawOTag, always },
+	{ DS_AT(loadImage), "loadimage", onLoadImage, always },
+	{ DS_AT(moveImage), "moveimage", onMoveImage, always },
+	{ DS_AT(vsyncWait), "vsync", onVsyncWait, withCounter },
+	{ DS_AT(vsync), "vsyncquery", onVSync, withCounter },
+	{ DS_AT(gte.mulMatrix0), "gtemath", onMulMatrix0, always },
+	{ DS_AT(gte.squareRoot0), "gtemath", onSquareRoot0, withSquareRoots },
+	{ DS_AT(gte.vectorNormal), "gtemath", onVectorNormal, withInverseRoots },
+	{ DS_AT(gte.vectorNormalS), "gtemath", onVectorNormalS, withInverseRoots },
+};
+#undef DS_AT
+
+// Every replaced function's entry comes here: the replacement of the executable in RAM whose function is at this address, if
+// there's one; else it's that executable's own code, run as it is.
+int onEntry(CPUState *cpu, uint32_t at)
+{
+	for (const PsxSdkAddresses& s : executableSets())
+	{
+		if (!resident(s))
+			continue;
+		for (const Replacement& r : replacements)
+			if (r.at(s) == at && r.wanted(s) && !psx_sdk_off(r.off))
+			{
+				sdk = s;
+				return r.with(cpu, at);
+			}
+	}
+	return 0;
+}
+}
+
 void psx_sdk_install(const char *pluginId, const PsxSdkAddresses& addresses)
 {
-	sdk = addresses;
+	psx_sdk_install(pluginId, &addresses, 1);
+}
+
+void psx_sdk_install(const char *pluginId, const PsxSdkAddresses *executables, size_t count)
+{
+	executableSets().assign(executables, executables + count);
+	sdk = executableSets().empty() ? PsxSdkAddresses{} : executableSets()[0];
 	captureTo = std::getenv("DEADSTATION_CAPTURE");
 	psx_mod_register_vblank_plugin(pluginId, onBlank);
 	if (!psx_sdk_native())
 		return;
-	const auto filter = [pluginId](uint32_t at, PSXModFunctionFilterCallback f) {
-		if (at != 0)
-			psx_mod_register_function_filter_plugin(pluginId, at, f);
-	};
-	if (!psx_sdk_off("drawotag"))
-		filter(sdk.drawOTag, onDrawOTag);
-	if (!psx_sdk_off("loadimage"))
-		filter(sdk.loadImage, onLoadImage);
-	if (!psx_sdk_off("moveimage"))
-		filter(sdk.moveImage, onMoveImage);
-	if (sdk.vsyncCounter != 0 && !psx_sdk_off("vsync"))
-		filter(sdk.vsyncWait, onVsyncWait);
-	if (sdk.vsyncCounter != 0 && !psx_sdk_off("vsyncquery"))
-		filter(sdk.vsync, onVSync);
+	std::vector<uint32_t> hooked;
+	for (const PsxSdkAddresses& s : executableSets())
+		for (const Replacement& r : replacements)
+		{
+			const uint32_t at = r.at(s);
+			if (at != 0 && r.wanted(s) && !psx_sdk_off(r.off) && std::find(hooked.begin(), hooked.end(), at) == hooked.end())
+			{
+				psx_mod_register_function_filter_plugin(pluginId, at, onEntry);
+				hooked.push_back(at);
+			}
+		}
+	// LIBPAD and the disc: the first set's (a game of several executables gives them in one)
 	if (sdk.pad.initDirect != 0 && !psx_sdk_off("pad"))
 	{
 		const PsxLibpadAddresses& p = sdk.pad;
+		const auto filter = [pluginId](uint32_t at, PSXModFunctionFilterCallback f) {
+			if (at != 0)
+				psx_mod_register_function_filter_plugin(pluginId, at, f);
+		};
 		filter(p.initDirect, onPadInitDirect);
 		for (uint32_t f : { p.startCom, p.startComMain, p.stopCom, p.stopComMain, p.setAct, p.setActAlign, p.setMainMode, p.chkVsync })
 			filter(f, onPadNothing);
@@ -376,17 +455,6 @@ void psx_sdk_install(const char *pluginId, const PsxSdkAddresses& addresses)
 		filter(p.getState, onPadGetState);
 		filter(p.infoMode, onPadInfoMode);
 		padsNative = true;
-	}
-	if (!psx_sdk_off("gtemath"))
-	{
-		filter(sdk.gte.mulMatrix0, onMulMatrix0);
-		if (sdk.gte.squareRootTable != 0)
-			filter(sdk.gte.squareRoot0, onSquareRoot0);
-		if (sdk.gte.inverseRootTable != 0)
-		{
-			filter(sdk.gte.vectorNormal, onVectorNormal);
-			filter(sdk.gte.vectorNormalS, onVectorNormalS);
-		}
 	}
 	if (!psx_sdk_off("disc"))
 		deadstation::libs::installDisc(pluginId, sdk);
