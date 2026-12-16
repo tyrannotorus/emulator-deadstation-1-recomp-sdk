@@ -1,0 +1,36 @@
+--- a/runtime/include/psx_cycles.h
++++ b/runtime/include/psx_cycles.h
+@@ -82,6 +82,10 @@
+ /* Local patch 0030: guest time per instruction, in 256ths (256: as charged): less, and the guest CPU is that much faster against
+  * its vertical blanks and devices, a console overclocked. A module's plugin sets it for what asks more of the CPU than the PlayStation had. */
+ extern uint32_t psx_cycle_rate;
++/* Local patch 0042: the rate while the CPU is in an exception (the BIOS's interrupt handlers, their waits on a device), 0 the
++ * same as psx_cycle_rate: a game's code faster against its blanks, the kernel's polling loops not spun the longer for it. */
++extern uint32_t psx_cycle_rate_exception;
++extern int psx_lean_in_exception;
+ static inline void psx_advance_cycles(uint32_t cycles) {
+ #if !defined(PSX_COSIM)
+     if (g_psx_cyc_batch) {
+@@ -100,7 +104,10 @@
+         }
+     }
+ #endif
+-    if (psx_cycle_rate != 256u) cycles = (uint32_t)(((uint64_t)cycles * psx_cycle_rate) >> 8);
++    {
++        const uint32_t rate = psx_lean_in_exception && psx_cycle_rate_exception ? psx_cycle_rate_exception : psx_cycle_rate;
++        if (rate != 256u) cycles = (uint32_t)(((uint64_t)cycles * rate) >> 8);
++    }
+     if (cycles == 0u) return;
+ #if defined(PSX_COSIM)
+     psx_advance_cycles_slow(cycles);
+--- a/runtime/src/psx_cycles.c
++++ b/runtime/src/psx_cycles.c
+@@ -135,6 +135,8 @@
+ /* Exported for the inlined psx_advance_cycles / psx_cyc_charge hot path. */
+ uint64_t psx_next_service_cycle = 0;         /* absolute; 0 = dirty, recompute  */
+ uint32_t psx_cycle_rate = 256u;	/* Local patch 0030 */
++uint32_t psx_cycle_rate_exception = 0u;	/* Local patch 0042 */
++__attribute__((weak)) int psx_lean_in_exception;	/* (interrupts.c's; a weak stand-in where it isn't linked: the unit tests) */
+ int      psx_in_device_service  = 0;         /* re-entrancy guard               */
+ int      g_plp_cycle_diag       = 0;
+ uint64_t g_plp_adv_calls        = 0;
