@@ -1,0 +1,32 @@
+--- a/runtime/include/dma.h	2026-12-16 08:48:54.228807303 -0400
++++ b/runtime/include/dma.h	2026-12-16 08:48:54.326970138 -0400
+@@ -31,6 +31,8 @@
+ /* Cycle-budgeted precise event slicing: guest CPU cycles until a DELIVERABLE
+  * DMA IRQ (bit3 unmasked in i_mask). UINT32_MAX if none. */
+ uint32_t dma_cycles_to_irq(uint32_t i_mask);
++/* Local patch 0043: the SPU DMA's cost a word (dma.c) */
++extern uint32_t psx_dma_spu_cycles_per_word;
+ /* Mask-blind scheduler boundary: next DMA word movement or delayed completion,
+  * not merely the final IRQ. RAM-producing DMA must become visible at its
+  * per-word due cycle even when guest code polls ordinary RAM instead of DICR. */
+--- a/runtime/src/dma.c	2026-12-16 08:48:54.227842921 -0400
++++ b/runtime/src/dma.c	2026-12-16 08:48:54.326466057 -0400
+@@ -127,6 +127,9 @@
+  * the storm and matches hardware (the SPU RAM payload still moves immediately;
+  * only the busy-bit clear + completion IRQ are deferred). */
+ #define DMA_SPU_CYCLES_PER_WORD      48u
++/* Local patch 0043: the SPU DMA's cost a word, DMA_SPU_CYCLES_PER_WORD unless a module sets it (after the BIOS's SPU init):
++ * a game that waits on its sound banks' transfers in play (King's Field, a creature's bank as it comes: 46 ms at 48). */
++uint32_t psx_dma_spu_cycles_per_word = DMA_SPU_CYCLES_PER_WORD;
+ 
+ /* DMA-execution provenance flags (read by memory.c's psx_write_word d44_note probe
+  * for the MMX6 VSync-callback-pointer corruption hunt). g_dma_exec_depth>0 means a
+@@ -1130,7 +1133,7 @@
+             break;
+         case 4:
+             schedule_delayed_complete(4, execute_ch4_spu(),
+-                                      DMA_SPU_CYCLES_PER_WORD);
++                                      psx_dma_spu_cycles_per_word ? psx_dma_spu_cycles_per_word : 1u);
+             break;
+         case 5:
+             execute_ch5_pio();
