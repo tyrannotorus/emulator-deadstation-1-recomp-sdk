@@ -91,7 +91,7 @@ struct DeadstationWorldCamera
 };
 extern "C" void deadstation_world_load(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells);
 // The cells (ascending), lit by the tint (deadstation_tint), in order with what's drawn.
-// parts: 1 what's solid, 2 what's cut out, near to far. The cells near to far. (Solid first and the sky next, for what's behind it to cost nothing; then what's cut out.)
+// parts: 1 what's solid, 2 what's cut out, near to far; with 4, the camera is mirrored (a reflection: r's determinant negative), its polygons' fronts wound the other way. The cells near to far. (Solid first and the sky next, for what's behind it to cost nothing; then what's cut out.)
 extern "C" void deadstation_world_draw(const DeadstationWorldCamera *camera, const uint16_t *cells, size_t count, int parts);
 // Kinds of the mesh left out, by bit (0 solid, 1 cut out, 2 and 3 the same two-sided, 4 and 5 solid edges): a module measuring what each costs the GPU
 extern int deadstation_world_skip;
@@ -121,7 +121,8 @@ extern "C" void deadstation_world_numbers(const float *solid, const float *other
 extern "C" void deadstation_world_sky_load(const DeadstationWorldTriangle *triangles, size_t count);
 extern "C" void deadstation_world_sky(const DeadstationWorldCamera *camera);
 // What moves or changes each frame, as quads in the world (two triangles: 0 1 2, 1 3 2), drawn with the camera the mesh is. semi: 0 solid, 1 + a blend mode, over what's drawn, none of its
-// depth written. Solid ones are drawn with the mesh's solid numbers and shaders (deadstation_world_numbers).
+// depth written. Solid ones are drawn with the mesh's solid numbers and the module's solid shaders while deadstation_world_numbers says so (ownSolid; what has
+// transparent texels by its solidEdgeFrag, which then leaves them out itself), else with the others' numbers and the SDK's.
 struct DeadstationWorldQuad
 {
 	int16_t p[4][3];

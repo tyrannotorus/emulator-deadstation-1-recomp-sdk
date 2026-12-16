@@ -81,6 +81,7 @@ constexpr uint32_t StencilMark = 1u << 24;	// a shadow's polygons: no colour, a 
 constexpr uint32_t StencilMarked = 1u << 25;	// and the one draw that darkens where that bit is, moving it to the bit that says it's done
 constexpr uint32_t PageAlpha = 1u << 26;	// drawn straight into a page (flushScene): alpha left as it's cleared, opaque. The display blends by each pixel's alpha, over black
 constexpr uint32_t CullBit = 1u << 23;	// a world's one-sided polygons: the backs not drawn
+constexpr uint32_t MirrorBit = 1u << 27;	// a world drawn by a mirrored camera (a reflection): its fronts wound the other way
 // A world as a mesh (native_draw.h)
 struct WorldVertex
 {
@@ -543,7 +544,7 @@ vk::UniquePipeline buildPipeline(uint32_t key)
 	vk::PipelineViewportStateCreateInfo viewport(vk::PipelineViewportStateCreateFlags(), 1, nullptr, 1, nullptr);
 	// (a world's polygons are wound as the game has them: their fronts clockwise on the screen)
 	vk::PipelineRasterizationStateCreateInfo raster(vk::PipelineRasterizationStateCreateFlags(), false, false, vk::PolygonMode::eFill,
-			(key & CullBit) != 0 ? vk::CullModeFlagBits::eBack : vk::CullModeFlagBits::eNone, worldKind ? vk::FrontFace::eClockwise : vk::FrontFace::eCounterClockwise, false, 0, 0, 0, 1.f);
+			(key & CullBit) != 0 ? vk::CullModeFlagBits::eBack : vk::CullModeFlagBits::eNone, worldKind && (key & MirrorBit) == 0 ? vk::FrontFace::eClockwise : vk::FrontFace::eCounterClockwise, false, 0, 0, 0, 1.f);
 	vk::PipelineMultisampleStateCreateInfo multisample;
 	// the mask bit: check = draw only where the stencil is 0; the stencil written is the set-mask state
 	vk::StencilOpState st(vk::StencilOp::eKeep, set && check ? vk::StencilOp::eInvert : vk::StencilOp::eReplace, vk::StencilOp::eKeep,
@@ -3575,6 +3576,8 @@ void bWorldDraw(const DeadstationWorldCamera& camera, const uint16_t *cells, int
 		uint32_t key = (cutOut ? World : kind >= 4 ? (lit ? WorldOwnEdge : WorldEdge) : (lit ? WorldOwnSolid : WorldOpaque)) | SceneBit | stencilBits() | 2u << 20;
 		if (!twoSided)
 			key |= CullBit;
+		if ((parts & 4) != 0)
+			key |= MirrorBit;
 		uint32_t first = 0, length = 0;
 		const auto flush = [&]() {
 			if (length == 0)
@@ -3715,11 +3718,13 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 	const int si = worldScene(camera, push, box);
 	if (si < 0)
 		return;
-	// (what's solid takes a module's numbers, as the mesh's cut-outs. What's added or blended, not)
+	// (what's solid takes a module's numbers, as the mesh's cut-outs; with its own solid shaders on (deadstation_world_numbers), its solid
+	// numbers and those shaders, what has transparent texels by its edge shader. What's added or blended, not)
+	const bool own = g.worldOwnSolid && g.worldOwnVert && g.worldPushSize == sizeof(WorldPush);
 	{
 		DeadstationWorldQuad first;
 		std::memcpy(&first, bytes, sizeof(first));
-		worldLook(push, first.semi == 0 ? 2 : 0);
+		worldLook(push, first.semi == 0 ? (own ? 1 : 2) : 0);
 	}
 	int pushAt = (int)g.worldPushes.size();
 	g.worldPushes.push_back(push);
@@ -3770,7 +3775,8 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 		}
 		// blended only if the page has texels that are; what's cut out, cut out
 		const bool blended = q.semi != 0 && (memoClass == 7 || (memoClass & 4));
-		const uint32_t key = (blended ? World | (uint32_t)q.semi << 4 | 1u << 20 : ((memoClass & 1) != 0 || memoClass == 7 ? World : WorldOpaque) | 2u << 20) | SceneBit | stencilBits();
+		const bool cutOut = (memoClass & 1) != 0 || memoClass == 7;
+		const uint32_t key = (blended ? World | (uint32_t)q.semi << 4 | 1u << 20 : (own ? (cutOut ? WorldOwnEdge : WorldOwnSolid) : cutOut ? World : WorldOpaque) | 2u << 20) | SceneBit | stencilBits();
 		if (key != runKey || runCount == 0)
 		{
 			endRun();
