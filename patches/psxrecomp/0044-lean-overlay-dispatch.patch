@@ -1,0 +1,156 @@
+--- a/tools/compile_overlays.py
++++ b/tools/compile_overlays.py
+@@ -2965,6 +2965,13 @@
+             '    return 0;',
+             '}',
+             '',
++            'PsxOvFn psx_overlay_static_resolve(uint32_t addr, const uint32_t **ranges,',
++            '                                   uint32_t *count) {',
++            '    (void)ranges; (void)count;',
++            '    (void)psx_overlay_static_find_variant(addr);',
++            '    return 0;',
++            '}',
++            '',
+             'uint32_t psx_overlay_static_entry_count(void) { return 0u; }',
+             '',
+             'int psx_overlay_static_entry_stats(uint32_t index, uint32_t *addr,',
+@@ -3041,6 +3048,19 @@
+         '    return 1;',
+         '}',
+         '',
++        '/* Local patch 0044: the function psx_overlay_dispatch would run for addr',
++        ' * now (the same gate), and the code ranges it was validated on; 0: none. */',
++        'PsxOvFn psx_overlay_static_resolve(uint32_t addr, const uint32_t **ranges,',
++        '                                   uint32_t *count) {',
++        '    const PsxOvVariant *v = psx_overlay_static_find_variant(addr);',
++        '    if (!v) return 0;',
++        '    psx_ov_static_hits++;',
++        '    psx_ov_entry_hits[psx_ov_found_entry]++;',
++        '    *ranges = v->ranges;',
++        '    *count = v->count;',
++        '    return v->fn;',
++        '}',
++        '',
+         f'uint32_t psx_overlay_static_entry_count(void) {{ return {n_entries}u; }}',
+         '',
+         '/* Entry `index` (sorted by address): its address, occupant count and',
+--- a/runtime/src/dirty_ram_interp.c
++++ b/runtime/src/dirty_ram_interp.c
+@@ -2484,6 +2484,49 @@
+  * address, and dirty_ram_dispatch's clean path calls psx_dispatch_game_compiled) after a trace, hooks, a table
+  * search and its own bookkeeping; this sets the same context around the call (interpreter-active, phase 3, mixed
+  * depth). 0: not taken (nothing done), the full dispatch follows. */
++#ifdef PSX_HAS_OVERLAY_DISPATCH
++/* Local patch 0044: a call into a compiled overlay function, straight to the function the overlay dispatch picked for
++ * that address last time, while nothing it was picked on has changed: the generation of every page its code spans
++ * (what the dispatch's own validation cache compares, overlay_loader.c), the text guard's epoch and the dirty-code
++ * generation (what routes a target to the game's own functions first). The full dispatch would reach the same
++ * function after its routing, the occupant search and the page sums. */
++typedef void (*LeanOvFn)(CPUState*);
++typedef struct { uint32_t addr, stamp; uint16_t page, pages; LeanOvFn fn; } LeanOvEntry;
++static LeanOvEntry s_lean_ov[4096];
++uint64_t g_lean_ov_fast, g_lean_ov_kept;
++extern const uint32_t* const g_overlay_page_gens;
++extern uint32_t g_dirty_ram_code_gen, g_text_clean_epoch;
++static inline uint32_t lean_ov_stamp(uint32_t page, uint32_t pages) {
++    uint32_t s = g_dirty_ram_code_gen + g_text_clean_epoch;
++    for (uint32_t p = 0; p < pages; p++) s += g_overlay_page_gens[page + p];
++    return s;
++}
++static inline LeanOvFn lean_ov_find(uint32_t addr) {
++    const LeanOvEntry* e = &s_lean_ov[(addr >> 2) & 4095u];
++    if (e->addr != addr || !e->fn || lean_ov_stamp(e->page, e->pages) != e->stamp) return 0;
++    return e->fn;
++}
++/* kept right after the dispatch validated it (before it runs): above the kernel window only, where nothing in the
++ * full dispatch claims an address before the overlays */
++static void lean_ov_keep(uint32_t addr, LeanOvFn fn, const uint32_t* ranges, uint32_t count) {
++    extern int fntrace_is_game_started(void);
++    if ((addr & 0x1FFFFFFFu) < 0x10000u || addr == 0x80000048u || !fntrace_is_game_started() || !count) return;
++    uint32_t lo = 0xFFFFFFFFu, hi = 0;
++    for (uint32_t i = 0; i < count; i++) {
++        uint32_t off = 0, len = ranges[i * 2u + 1u];
++        if (!len || !psx_ram_resolve(ranges[i * 2u], len, &off)) return;
++        if (off < lo) lo = off;
++        if (off + len > hi) hi = off + len;
++    }
++    const uint32_t page = lo >> 12, pages = ((hi - 1u) >> 12) - page + 1u;
++    if (pages > 8u) return;
++    LeanOvEntry* e = &s_lean_ov[(addr >> 2) & 4095u];
++    e->addr = addr, e->page = (uint16_t)page, e->pages = (uint16_t)pages, e->fn = fn;
++    e->stamp = lean_ov_stamp(page, pages);
++    g_lean_ov_kept++;
++}
++#endif
++
+ int psx_lean_game_dispatch(CPUState* cpu, uint32_t addr) {
+     extern int fntrace_is_game_started(void);
+     extern uint32_t g_text_clean_epoch;
+@@ -2506,6 +2549,20 @@
+         fn = s_fast[ci].fn;
+         resume = s_fast[ci].resume;
+     } else {
++#ifdef PSX_HAS_OVERLAY_DISPATCH
++        /* local patch 0044: the overlay function kept for this address, in the context dirty_ram_dispatch gives it */
++        const LeanOvFn ov = lean_ov_find(addr);
++        if (ov) {
++            const int prev_active = g_dirty_interp_active, prev_phase = g_exec_phase;
++            g_dirty_interp_active = 1;
++            g_exec_phase = 3;
++            g_lean_ov_fast++;
++            ov(cpu);
++            g_exec_phase = prev_phase;
++            g_dirty_interp_active = prev_active;
++            return 1;
++        }
++#endif
+         const uint32_t* ranges = 0;
+         uint32_t count = 0;
+         PsxGameEntryFn found = psx_game_entry_lookup(addr, &resume, &ranges, &count);
+@@ -2991,7 +3048,21 @@
+         extern int psx_overlay_dispatch(CPUState *cpu, uint32_t addr);
+         int previous_phase = g_exec_phase;
+         g_exec_phase = 3;
++#if defined(PSX_LEAN_TIMING) && defined(PSX_HAS_GAME_DISPATCH)
++        /* local patch 0044: the same dispatch, the function it validated kept for the lean path */
++        extern LeanOvFn psx_overlay_static_resolve(uint32_t addr, const uint32_t **ranges, uint32_t *count);
++        const uint32_t *ov_ranges = 0;
++        uint32_t ov_count = 0;
++        const LeanOvFn ov = psx_overlay_static_resolve(addr, &ov_ranges, &ov_count);
++        int handled = 0;
++        if (ov) {
++            lean_ov_keep(addr, ov, ov_ranges, ov_count);
++            ov(cpu);
++            handled = 1;
++        }
++#else
+         int handled = psx_overlay_dispatch(cpu, addr);
++#endif
+         g_exec_phase = previous_phase;
+         if (handled) return 1;
+     }
+@@ -3107,10 +3178,13 @@
+          * resident in this band; last_ext_ra names the caller that reached
+          * this interior. Both durable in the per_pc snapshot — no ring window,
+          * no offline join. See DirtyRamPcEntry. */
++#ifndef PSX_LEAN_TIMING
++        /* (lean, local patch 0044: not kept; the scan of every validated variant cost more than the call) */
+         extern uint32_t psx_overlay_resident_crc_at(uint32_t phys, int *valid);
+         int occ_ok = 0;
+         pc_entry->occ_crc = psx_overlay_resident_crc_at(phys, &occ_ok);
+         pc_entry->occ_ok = (uint8_t)occ_ok;
++#endif
+         pc_entry->last_ext_ra = cpu->gpr[31];
+     }
+     g_dirty_interp_chain_target = 0;
+--- a/runtime/src/memory.c
++++ b/runtime/src/memory.c
+@@ -1003,6 +1003,8 @@
+  */
+ static uint32_t overlay_watch_bitmap[DIRTY_RAM_BITMAP_WORDS];
+ static uint32_t overlay_page_gen[DIRTY_RAM_PAGE_COUNT];
++/* local patch 0044: read by the lean overlay dispatch (dirty_ram_interp.c) */
++const uint32_t *const g_overlay_page_gens = overlay_page_gen;
+ 
+ void dirty_ram_reset_for_boot(void) {
+     memset(dirty_ram_bitmap, 0, sizeof(dirty_ram_bitmap));

@@ -28,6 +28,15 @@ endforeach()
 # PSXRecomp's lean CPU timing (patch 0011): whole-instruction cycles and an inline branch check, for the Brick's CPU;
 # its GPU drawn by Deadstation's Vulkan (psx_gpu.cpp, patch 0012: PSXRecomp's own Vulkan backend left out)
 target_compile_definitions(psx-runtime PRIVATE PSX_LEAN_TIMING=1 PSX_HOST_VK_RENDERER=1)
+# The compiled game's lean CPU time charged a block at a time, at each block's leader (patch 0046): its translation
+# units, generated an instruction's step at each instruction (the recompiler's default) and psx_slice_block with the
+# block's instruction count at each block; not the BIOS's (OpenBIOS_full.c: no block leaders)
+get_target_property(_ds_runtime_sources psx-runtime SOURCES)
+foreach(_src IN LISTS _ds_runtime_sources)
+    if(_src MATCHES "/generated/(overlays_static_[0-9]+|[^/]+_full_[0-9]+)\\.c$")
+        set_property(SOURCE "${_src}" TARGET_DIRECTORY psx-runtime APPEND PROPERTY COMPILE_DEFINITIONS PSX_LEAN_BLOCK_CHARGE=1)
+    endif()
+endforeach()
 set(_ds_sources ${_ds_brick}/host.cpp ${_ds_brick}/host_link.cpp ${_ds_brick}/psx_gpu.cpp ${_ds_brick}/video.cpp ${_ds_brick}/panel.cpp
         ${_ds_brick}/device.cpp)
 target_sources(psx-runtime PRIVATE ${_ds_sources} ${_ds_brick}/gl_absent.c ${_ds_spirv})

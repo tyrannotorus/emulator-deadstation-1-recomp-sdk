@@ -1,0 +1,35 @@
+--- a/runtime/src/interrupts.c
++++ b/runtime/src/interrupts.c
+@@ -2021,6 +2021,13 @@
+     /* Nested delivery: a level-2 exit must leave level-1 flagged. */
+     in_exception = prev_in_exception;
+     if (exception_nest_depth > 0) exception_nest_depth--;
++#ifdef PSX_LEAN_TIMING
++    /* Local patch 0047: a blank that came due in the handler (no event there: psx_cycles.c) fires at the next check */
++    if (!in_exception && interrupts_cycles_to_vblank() == 0u) {
++        extern uint64_t psx_next_service_cycle;
++        psx_next_service_cycle = 0;
++    }
++#endif
+ 
+     /* Adaptive cooldown: if the handler acknowledged the interrupt (cleared
+      * some I_STAT bits), the interrupt won't immediately re-fire and we need
+--- a/runtime/src/psx_cycles.c
++++ b/runtime/src/psx_cycles.c
+@@ -177,6 +177,16 @@
+ }
+ static uint32_t devices_cycles_to_next_internal_event(void) {
+     uint32_t best = interrupts_cycles_to_vblank();   /* frame pacing always */
++#ifdef PSX_LEAN_TIMING
++    /* Local patch 0047: a blank come due inside an exception handler is no event until the handler returns
++     * (interrupts_service_scheduled_events fires none there; interrupts.c's exception exit marks the deadline stale
++     * for it). Due, it stepped the devices a cycle at a time through any handler outlasting the blank: King's
++     * Field's CD callback waiting on its next command's answer, 31,000 steps and 17 ms in one frame. */
++    {
++        extern int psx_get_in_exception(void);
++        if (best == 0u && psx_get_in_exception()) best = UINT32_MAX;
++    }
++#endif
+     int who = 0;
+     uint32_t t = timers_cycles_to_irq(0xFFFFFFFFu);  if (t < best) best = t, who = 1;
+     uint32_t c = cdrom_cycles_to_irq(0xFFFFFFFFu);   if (c < best) best = c, who = 2;

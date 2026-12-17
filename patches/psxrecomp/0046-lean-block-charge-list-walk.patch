@@ -1,0 +1,242 @@
+--- a/runtime/include/cpu_state.h
++++ b/runtime/include/cpu_state.h
+@@ -179,6 +179,22 @@
+ void psx_precise_slice_init_from_env(void);
+ #ifdef PSX_OVERLAY_DLL_BUILD
+ int psx_slice_block(CPUState* cpu, uint32_t block_addr, uint32_t bcyc, int side_effects);
++#elif defined(PSX_LEAN_TIMING) && defined(PSX_LEAN_BLOCK_CHARGE) && !defined(PSX_COSIM)
++/* Local patch 0046 (lean timing a block at a time): a compiled game's block (its translation unit built with
++ * PSX_LEAN_BLOCK_CHARGE) charges its instructions' lean base here, at its leader, once: 2 each (psx_cyc.h's
++ * PSX_LEAN_CPI, checked there), where an instruction's own step is then empty and a CPU load charges the rest of its
++ * cost. The same cycles as an instruction at a time (bcyc counts every instruction the block runs), without the
++ * counter's load, add and store at each instruction, which the compiler can't merge across the guest's register
++ * stores. */
++extern uint64_t psx_cycle_count;
++extern int psx_in_device_service;
++extern uint32_t g_psx_cyc_batch;
++static inline int psx_slice_block(CPUState* cpu, uint32_t block_addr, uint32_t bcyc, int side_effects) {
++    if (g_psx_precise_slice && psx_slice_block_impl(cpu, block_addr, bcyc, side_effects)) return 1;
++    if (psx_in_device_service) psx_cycle_count += (uint64_t)bcyc * 2u;
++    else g_psx_cyc_batch += bcyc * 2u;
++    return 0;
++}
+ #else
+ static inline int psx_slice_block(CPUState* cpu, uint32_t block_addr, uint32_t bcyc, int side_effects) {
+     if (!g_psx_precise_slice) return 0;
+--- a/runtime/include/psx_cyc.h
++++ b/runtime/include/psx_cyc.h
+@@ -49,6 +49,17 @@
+ #define PSX_LEAN 1
+ #define PSX_LEAN_CPI  2u
+ #define PSX_LEAN_LOAD 6u
++/* Local patch 0046: what a CPU load charges itself: all of PSX_LEAN_LOAD, or in a block-charged translation unit
++ * (PSX_LEAN_BLOCK_CHARGE) the rest past the PSX_LEAN_CPI its block's leader charged (cpu_state.h's psx_slice_block,
++ * 2 an instruction), where an instruction's step charges nothing */
++#ifdef PSX_LEAN_BLOCK_CHARGE
++#if PSX_LEAN_CPI != 2u
++#error "cpu_state.h's psx_slice_block charges a block 2 an instruction"
++#endif
++#define PSX_LEAN_LOAD_OWN (PSX_LEAN_LOAD - PSX_LEAN_CPI)
++#else
++#define PSX_LEAN_LOAD_OWN PSX_LEAN_LOAD
++#endif
+ #endif
+ 
+ /* Load-charge batching (MotK VLC): cache the nearer of the next device
+@@ -226,7 +237,9 @@
+ static inline void psx_cyc_step(CPUState* cpu, uint32_t reg_mask) {
+ #ifdef PSX_LEAN
+     (void)cpu; (void)reg_mask;
++#ifndef PSX_LEAN_BLOCK_CHARGE
+     psx_cyc_charge(PSX_LEAN_CPI);
++#endif
+     return;
+ #endif
+     psx_cyc_base(cpu);
+@@ -247,6 +260,15 @@
+ int psx_load_delay_enabled(void);
+ uint32_t psx_cyc_load_word_slow(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask);
+ uint16_t psx_cyc_load_half_slow(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask);
++#if defined(PSX_LEAN) && defined(PSX_LEAN_BLOCK_CHARGE)
++/* Local patch 0046: a block-charged translation unit's out-of-line loads, charging PSX_LEAN_LOAD_OWN (memory.c) */
++uint32_t psx_cyc_load_word_slow_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask);
++uint16_t psx_cyc_load_half_slow_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask);
++uint8_t psx_cyc_load_byte_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask);
++#define psx_cyc_load_word_slow psx_cyc_load_word_slow_bc
++#define psx_cyc_load_half_slow psx_cyc_load_half_slow_bc
++#define psx_cyc_load_byte psx_cyc_load_byte_bc
++#endif
+ 
+ /* Overlay DLLs route timed loads through the host callback shim so they share
+  * runtime timing and memory state. Normal generated code keeps the main-RAM
+@@ -267,7 +289,7 @@
+ #ifdef PSX_LEAN
+         {
+             uint32_t value;
+-            psx_cyc_charge(PSX_LEAN_LOAD);
++            psx_cyc_charge(PSX_LEAN_LOAD_OWN);
+             memcpy(&value, g_psx_ram + (phys & g_psx_ram_mask), sizeof(value));
+             return value;
+         }
+@@ -305,7 +327,7 @@
+ #ifdef PSX_LEAN
+         {
+             uint16_t value;
+-            psx_cyc_charge(PSX_LEAN_LOAD);
++            psx_cyc_charge(PSX_LEAN_LOAD_OWN);
+             memcpy(&value, g_psx_ram + (phys & g_psx_ram_mask), sizeof(value));
+             return value;
+         }
+--- a/runtime/src/dma.c
++++ b/runtime/src/dma.c
+@@ -829,7 +829,61 @@
+     return 1;
+ }
+ 
++#ifdef PSX_LEAN_TIMING
++/* Local patch 0046 (lean timing): the native walk (psx_native_gpu_list) directly, when nothing watches its nodes (no
++ * node hook, no widescreen UI prepass to check them against) and the mods' aperture holds nothing (every tag a RAM
++ * address): the same reads, GP0 words and ordering-table ranks, in order, as dma_gpu_ll_advance with these ops, without
++ * its five calls through pointers at each node. A game's ordering table is mostly empty nodes: King's Field's took a
++ * play frame's 1 ms. */
++extern int gpu_ws_linked_list_validating(void);
++extern void gpu_set_gp0_linked_list_empty_nodes(uint32_t count);
++extern uint32_t psx_mod_gpu_dma_memory_used_bytes(void);
++extern uint8_t *memory_get_ram_ptr(void);
++static inline uint32_t native_list_word(const uint8_t *ram, uint32_t address) {
++    const uint32_t a = address & 0x1FFFFFFFu;
++    if (a < PSX_MAIN_RAM_WINDOW_BYTES) {
++        uint32_t v;
++        memcpy(&v, ram + (a & g_psx_ram_mask & ~3u), 4);
++        return v;
++    }
++    return psx_read_word(address);
++}
++static uint32_t native_gpu_list_direct(uint32_t addr) {
++    const uint8_t *const ram = memory_get_ram_ptr();
++    uint32_t cur = psx_mod_gpu_dma_resolve_address_for(addr & 0x00FFFFFFu, 0u);
++    uint32_t total = 0, nodes = 0, empty = 0;
++    for (;;) {
++        if (nodes >= 0x40000u) break;
++        cur = psx_mod_gpu_dma_resolve_address_for(cur, 0u);
++        const uint32_t header = native_list_word(ram, cur);
++        const uint32_t count = header >> 24, next = header & 0x00FFFFFFu;
++        nodes++;
++        total++;
++        if (count == 0u) {
++            empty++;
++        } else {
++            if (empty) { gpu_set_gp0_linked_list_empty_nodes(empty); empty = 0; }
++            for (uint32_t i = 0; i < count; i++) {
++                const uint32_t at = psx_mod_gpu_dma_resolve_address_for(cur + 4u + i * 4u, 0u);
++                const uint32_t word = native_list_word(ram, at);
++                gpu_set_gp0_source(at);
++                gpu_write_gp0(word);
++            }
++            total += count;
++        }
++        if (next == 0x00FFFFFFu) break;
++        cur = next;
++    }
++    if (empty) gpu_set_gp0_linked_list_empty_nodes(empty);
++    return total;
++}
++#endif
++
+ uint32_t psx_native_gpu_list(uint32_t addr) {
++#ifdef PSX_LEAN_TIMING
++    if (!psx_gpu_list_node_hook && !gpu_ws_linked_list_validating() && psx_mod_gpu_dma_memory_used_bytes() == 0u)
++        return native_gpu_list_direct(addr);
++#endif
+     static const DMAGPULinkedListOps ops = {
+         gpu_ll_resolve_address,
+         gpu_ll_read_word,
+--- a/runtime/src/gpu.c
++++ b/runtime/src/gpu.c
+@@ -3162,6 +3162,14 @@
+                                              : (uint16_t)(gp0_ot_rank + 1u);
+     }
+ }
++#ifdef PSX_LEAN_TIMING
++/* Local patch 0046: count empty ordering-table nodes at once (dma.c's direct display-list walk), as count calls of
++ * gpu_set_gp0_linked_list_node with no words */
++void gpu_set_gp0_linked_list_empty_nodes(uint32_t count) {
++    for (; count != 0u; count--)
++        gp0_ot_rank = gp0_ot_rank == 0xFFFFu ? 0u : (uint16_t)(gp0_ot_rank + 1u);
++}
++#endif
+ 
+ void gpu_ws_end_linked_list(void) {
+     gp0_ot_rank = 0xFFFFu;
+@@ -5690,6 +5698,10 @@
+     }
+ }
+ 
++#ifdef PSX_LEAN_TIMING
++/* Local patch 0046: a widescreen UI prepass the walk's nodes are checked against (gpu_ws_validate_linked_list_*) */
++int gpu_ws_linked_list_validating(void) { return ws_ui_prepass_count != 0; }
++#endif
+ void gpu_ws_validate_linked_list_header(uint32_t addr, uint32_t header) {
+     if (ws_ui_prepass_count == 0) return;
+ 
+--- a/runtime/src/memory.c
++++ b/runtime/src/memory.c
+@@ -143,6 +143,10 @@
+     return psx_mod_gpu_dma_resolve_address_for(
+         address, mod_gpu_dma_memory_used);
+ }
++#ifdef PSX_LEAN_TIMING
++/* Local patch 0046: the aperture's allocated bytes (dma.c's direct display-list walk: none, every address in RAM) */
++uint32_t psx_mod_gpu_dma_memory_used_bytes(void) { return mod_gpu_dma_memory_used; }
++#endif
+ 
+ /* Exposed for inlined main-RAM load helpers in psx_cyc.h (VLC/decode hot path). */
+ uint8_t *g_psx_ram = ram;
+@@ -2666,6 +2670,32 @@
+ #endif
+     return psx_read_byte(addr);
+ }
++#ifdef PSX_LEAN
++/* Local patch 0046: the same loads for a block-charged translation unit (psx_cyc.h's PSX_LEAN_BLOCK_CHARGE), whose
++ * block leader charged PSX_LEAN_CPI of each already */
++uint32_t psx_cyc_load_word_slow_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
++    (void)cpu; (void)rt; (void)reg_mask;
++    psx_cyc_charge(PSX_LEAN_LOAD - PSX_LEAN_CPI);
++    { const uint8_t *p = lean_scratchpad_source(addr, 4u); if (p) { uint32_t v; memcpy(&v, p, 4); return v; } }
++    return psx_read_word(addr);
++}
++uint16_t psx_cyc_load_half_slow_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
++    (void)cpu; (void)rt; (void)reg_mask;
++    psx_cyc_charge(PSX_LEAN_LOAD - PSX_LEAN_CPI);
++    { const uint8_t *p = lean_scratchpad_source(addr, 2u); if (p) { uint16_t v; memcpy(&v, p, 2); return v; } }
++    return psx_read_half(addr);
++}
++uint8_t psx_cyc_load_byte_bc(CPUState* cpu, uint32_t addr, uint32_t rt, uint32_t reg_mask) {
++    (void)cpu; (void)rt; (void)reg_mask;
++    psx_cyc_charge(PSX_LEAN_LOAD - PSX_LEAN_CPI);
++#if defined(PSX_NO_DEBUG_TOOLS) && !defined(PSX_COSIM)
++    uint32_t phys;
++    if (psx_cyc_main_ram_fast_addr(addr, 1u, &phys)) return ram[phys];
++#endif
++    { const uint8_t *p = lean_scratchpad_source(addr, 1u); if (p) return *p; }
++    return psx_read_byte(addr);
++}
++#endif
+ 
+ /* LWC2 (GTE load): §1/DO_LDS done by psx_cyc_step(cpu,0); the GTE deadline stall by
+  * psx_gte_stall — both emitted before this call. 32-bit access, completion +1, no
+--- a/runtime/src/spu.c
++++ b/runtime/src/spu.c
+@@ -441,7 +441,12 @@
+ void spu_cd_audio_reset(void) {
+     SPU_LOCKED;
+     cd_buffering = 1;
++#ifndef PSX_LEAN_TIMING
+     memset(cd_ring, 0, sizeof(cd_ring));
++#endif
++    /* Local patch 0046 (lean timing): the ring left as it is: its samples are read only below cd_frame_count
++     * (cd_audio_pop), emptied here, and clearing its 1.4 MB at each CD command the game sends (Setmode, Pause, ...)
++     * took a play frame's 0.2 to 0.5 ms with the speaker's thread locked out. */
+     cd_read_pos = 0;
+     cd_write_pos = 0;
+     cd_frame_count = 0;

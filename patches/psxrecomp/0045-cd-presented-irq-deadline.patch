@@ -1,0 +1,17 @@
+--- a/runtime/src/cdrom.c
++++ b/runtime/src/cdrom.c
+@@ -3082,7 +3082,14 @@
+     if (!(i_mask & (1u << 2))) return 0xFFFFFFFFu;   /* IRQ_CDROM masked */
+     uint32_t best = 0xFFFFFFFFu;
+     /* Armed response awaiting presentation (raises bit2 at present_due). */
++#ifdef PSX_LEAN_TIMING
++    /* Local patch 0045: once presented (the latch), the response is no event: it stayed "due" (0 cycles away) until
++     * the guest's ack, and servicing stepped one cycle at a time through every CD interrupt's handling. Only that ack
++     * (an MMIO write, after which this deadline is computed again) or a new response re-arms the latch. */
++    if (cdrom_irq_mask_matches_reason(irq_enable, irq_flag) && !cdrom_intc_request_latched) {
++#else
+     if (cdrom_irq_mask_matches_reason(irq_enable, irq_flag)) {
++#endif
+         int rem = irq_present_rem_cycles();
+         uint32_t d = rem > 0 ? (uint32_t)rem : 0u;
+         if (d < best) best = d;
