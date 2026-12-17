@@ -48,6 +48,9 @@ void (*psx_gpu_triangle_source_hook)(uint32_t addr) = nullptr;
 #include <mutex>
 #include <thread>
 #include <stdexcept>
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -129,6 +132,11 @@ struct Slot
 	uint8_t *vertexMap = nullptr, *stagingMap = nullptr;
 	vk::DeviceSize vertexUsed = 0, stagingUsed = 0;
 	bool recording = false;
+	// (DEADSTATION_GPU_EACH: what the slot's work drew, for the slow frame's line: the counters at its start, then its own)
+	unsigned atScene = 0, scenePrims = 0, atScenePasses = 0, scenePasses = 0, atWorldDraws = 0, worldDraws = 0, atPresents = 0, presents = 0;
+	unsigned atVia[5] = {}, via[5] = {};
+	double atPixels = 0, atBlended = 0, pixels = 0, blended = 0;
+	uint64_t atVertices = 0, verticesDrawn = 0;
 	int borrowed = -1;		// submitted with a frame (Video::frameImage): that page's, whose fence is the panel's to wait on (Panel::waitDrawn), not ours
 };
 
@@ -242,6 +250,9 @@ struct State
 	// every timestamp written until the process ends (about 2 MB a second when every frame is timed)
 	vk::UniqueQueryPool timestamps;
 	static constexpr unsigned TimedEvery = 8;
+	// DEADSTATION_GPU_EACH=1: every frame timed (the sums no longer scaled), and a frame whose GPU work passes 25 ms told with its parts
+	bool timedEach = false;
+	double slowGpu = 0.025;
 	double gpuSeconds = 0, gpuKind[StampKinds] = {};
 	unsigned draws = 0;		// draw calls made
 	// this frame is 3D whose traced depths mean what they say (a module's plugin says so, deadstation_scene_perspective):
@@ -249,7 +260,9 @@ struct State
 	// corner is, and perspective would warp its texture
 	bool frameIs3D = false;
 	int quickDecodes = 0;			// pages decoded at once this frame (decodeNow)
-	unsigned drawnSinceShown = 0;	// the game's primitives since the last frame shown (none: the game repeated its frame)
+	unsigned drawnSinceShown = 0;
+	unsigned worldDrawCalls = 0, presentCalls = 0;
+	unsigned decodeVia[5] = {};	// (the same: decodes by way of: 0 a world slot at once, 1 decodeNow, 2 pending, 3 a world's pages, 4 gathered)	// (DEADSTATION_GPU_EACH's line: the world's draws and the presents a submission held)	// the game's primitives since the last frame shown (none: the game repeated its frame)
 	// the pixels primitives cover at the drawing's scale (their triangles' areas, twice for the two STP passes): all of
 	// them, the blended ones, the ones textured from VRAM (not the cache), the untextured ones
 	double pixels = 0, pixelsBlended = 0, pixelsVram = 0, pixelsFlat = 0;
@@ -428,21 +441,39 @@ Slot& slot()
 			if (g.dev.device.getQueryPoolResults(stampPool(s), g.current * StampsPerSlot, 2 + s.stamps, (2 + s.stamps) * 8, t,
 					sizeof(uint64_t), vk::QueryResultFlagBits::e64) == vk::Result::eSuccess)
 			{
-				g.gpuSeconds += (double)(t[1] - t[0]) * tick * State::TimedEvery;
+				const double scale = g.timedEach ? 1.0 : (double)State::TimedEvery;
+				double kind[StampKinds] = {}, biggest = 0;
+				int biggestKind = -1;
+				g.gpuSeconds += (double)(t[1] - t[0]) * tick * scale;
 				for (uint32_t k = 0; k < s.stamps / 2; k++)
-					g.gpuKind[s.stampKind[k]] += (double)(t[2 + 2 * k + 1] - t[2 + 2 * k]) * tick * State::TimedEvery;
+				{
+					const double d = (double)(t[2 + 2 * k + 1] - t[2 + 2 * k]) * tick;
+					g.gpuKind[s.stampKind[k]] += d * scale;
+					kind[s.stampKind[k]] += d;
+					if (d > biggest)
+						biggest = d, biggestKind = s.stampKind[k];
+				}
+				if (g.timedEach && (double)(t[1] - t[0]) * tick > g.slowGpu)
+					DS_LOG("recomp gpu: a slow frame (%u): %.1f ms on the GPU: passes %.1f, packs %.1f, copies %.1f, uploads %.1f, decodes %.1f, the native scene %.1f; %u timed, the longest %.1f ms (kind %d); "
+							"decodes by way of %u/%u/%u/%u/%u, %u world draws, %u presents, %u scene passes, %u scene primitives, %.2f M pixels (%.2f M blended), %llu vertices",
+							g.texFrame, (double)(t[1] - t[0]) * tick * 1000, kind[StampPass] * 1000, kind[StampPack] * 1000, kind[StampCopy] * 1000, kind[StampUpload] * 1000,
+							kind[StampDecode] * 1000, kind[StampScene] * 1000, s.stamps / 2, biggest * 1000, biggestKind, s.via[0], s.via[1], s.via[2], s.via[3], s.via[4], s.worldDraws, s.presents, s.scenePasses, s.scenePrims, s.pixels / 1e6, s.blended / 1e6,
+							(unsigned long long)s.verticesDrawn);
 			}
 			s.timed = false;
 		}
 		s.stamps = 0;
 		s.cmd->begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-		s.timing = g.timestamps && g.texFrame % State::TimedEvery == 0;
+		s.timing = g.timestamps && (g.timedEach || g.texFrame % State::TimedEvery == 0);
 		if (s.timing)
 		{
 			s.cmd->resetQueryPool(stampPool(s), g.current * StampsPerSlot, StampsPerSlot);
 			s.cmd->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, stampPool(s), g.current * StampsPerSlot);
 		}
 		s.vertexUsed = s.stagingUsed = 0;
+		s.atWorldDraws = g.worldDrawCalls, s.atPresents = g.presentCalls;
+		std::copy(std::begin(g.decodeVia), std::end(g.decodeVia), std::begin(s.atVia));
+		s.atScene = g.sceneDrawCount, s.atScenePasses = g.scenePassCount, s.atPixels = g.pixels, s.atBlended = g.pixelsBlended, s.atVertices = g.vertices;
 		s.recording = true;
 		barrier(*s.cmd);	// after the frames shown from VRAM (their reads), and the last slot's work
 	}
@@ -764,6 +795,18 @@ void endPass()
 
 void flushScene(int shown);
 
+// what a slot's recording drew (DEADSTATION_GPU_EACH's line), at its end: the counters since its start
+void slotCounted(Slot& s)
+{
+	s.scenePrims = g.sceneDrawCount >= s.atScene ? g.sceneDrawCount - s.atScene : 0;
+	s.scenePasses = g.scenePassCount >= s.atScenePasses ? g.scenePassCount - s.atScenePasses : 0;
+	s.worldDraws = g.worldDrawCalls - s.atWorldDraws, s.presents = g.presentCalls - s.atPresents;
+	for (int k = 0; k < 5; k++)
+		s.via[k] = g.decodeVia[k] - s.atVia[k];
+	s.pixels = std::max(g.pixels - s.atPixels, 0.0), s.blended = std::max(g.pixelsBlended - s.atBlended, 0.0);
+	s.verticesDrawn = g.vertices >= s.atVertices ? g.vertices - s.atVertices : 0;
+}
+
 void submit()
 {
 	flushScene(-2);
@@ -776,6 +819,7 @@ void submit()
 	{
 		s.cmd->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, stampPool(s), g.current * StampsPerSlot + 1);
 		s.timed = true;
+		slotCounted(s);
 	}
 	s.cmd->end();
 	g.dev.device.resetFences(*s.fence);
@@ -1680,6 +1724,7 @@ bool decodeNow(int index)
 	if (g.quickDecodes >= DecodesPerFrame)
 		return false;
 	g.quickDecodes++;
+	g.decodeVia[1]++;
 	decodeForced(index);
 	return true;
 }
@@ -1695,6 +1740,31 @@ void decodeForced(int index)
 	if (a.cw > 0 && overlapsDirty(a.cx, a.cy, a.cw, 1))
 		pack(clut);
 	decodeSlots({ index });
+}
+
+// Pages a run of polygons wants (bWorldQuads, bWorldSkyLoad: a creature come into view brings a dozen), gathered and then decoded
+// eight to a pass: a pass each, with its barriers, was most of a millisecond of this GPU's each (12 ms of a frame for 13 pages)
+std::vector<int> *decodeGathering = nullptr;
+void decodeGather(int index)
+{
+	if (std::find(decodeGathering->begin(), decodeGathering->end(), index) != decodeGathering->end())
+		return;
+	auto& t = g.texSlots[index];
+	if (anyCpuNewer())
+		flushUploads();
+	const PageArea a = pageArea(t.depth, t.page, t.clutX, t.clutY);
+	const int texels[4] = { a.px, a.py, a.pw, 256 }, clut[4] = { a.cx, a.cy, a.cw, 1 };
+	if (overlapsDirty(a.px, a.py, a.pw, 256))
+		pack(texels);
+	if (a.cw > 0 && overlapsDirty(a.cx, a.cy, a.cw, 1))
+		pack(clut);
+	decodeGathering->push_back(index);
+}
+void decodeGathered(std::vector<int>& gathered)
+{
+	for (size_t i = 0; i < gathered.size(); i += DecodeBands)
+		decodeSlots(std::vector<int>(gathered.begin() + (ptrdiff_t)i, gathered.begin() + (ptrdiff_t)std::min(gathered.size(), i + DecodeBands)));
+	gathered.clear();
 }
 
 // A world's pages that changed (the game's animated textures), all in one pass: one to a page is a whole pass of this GPU's for each, and several pages use each texel changed, by their CLUTs
@@ -1715,6 +1785,7 @@ void decodeWorldPages()
 			if (a.cw > 0 && overlapsDirty(a.cx, a.cy, a.cw, 1))
 				pack(clut);
 			ready.push_back(index);
+			g.decodeVia[3]++;
 			if ((int)ready.size() == DecodeBands)
 			{
 				decodeSlots(ready);
@@ -1762,6 +1833,7 @@ void decodePending()
 	if (ready.empty())
 		return;
 	(void)x0, (void)y0, (void)x1, (void)y1;
+	g.decodeVia[2] += (unsigned)ready.size();
 	decodeSlots(ready);
 }
 
@@ -2640,6 +2712,9 @@ bool init()
 		if (g.perf && hostVideo().timestampNs() > 0)
 			g.timestamps = g.dev.device.createQueryPoolUnique(vk::QueryPoolCreateInfo(vk::QueryPoolCreateFlags(),
 					vk::QueryType::eTimestamp, Slots * StampsPerSlot));
+		g.timedEach = g.timestamps && getenv("DEADSTATION_GPU_EACH") != nullptr;
+		if (g.timedEach && std::atof(getenv("DEADSTATION_GPU_EACH")) > 1.0)
+			g.slowGpu = std::atof(getenv("DEADSTATION_GPU_EACH")) / 1000.0;	// (its number: the ms a frame's told past; else 25)
 		if (g.mirror != nullptr)
 		{
 			std::vector<uint16_t> all(g.mirror, g.mirror + VramW * VramH);
@@ -3269,7 +3344,12 @@ int worldSlot(uint16_t page, uint16_t clut)
 		g.worldSlots.push_back(have->second);
 	}
 	if (!g.texSlots[have->second].valid)
-		decodeForced(have->second);
+	{
+		if (decodeGathering != nullptr)
+			decodeGather(have->second), g.decodeVia[4]++;
+		else
+			decodeForced(have->second), g.decodeVia[0]++;
+	}
 	return have->second;
 }
 
@@ -3321,6 +3401,8 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 		flushUploads();
 	std::unordered_map<uint32_t, int> slotOf;
 	std::vector<int> slotFor(count);
+	static std::vector<int> gathered;	// (its pages decoded together after: eight to a pass, not a pass each)
+	decodeGathering = &gathered;
 	for (size_t i = 0; i < count; i++)
 	{
 		const DeadstationWorldTriangle& t = triangles[i];
@@ -3340,6 +3422,8 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 		}
 		slotFor[i] = found->second;
 	}
+	decodeGathering = nullptr;
+	decodeGathered(gathered);
 	// Each polygon by what it shows. A discard turns off this GPU's hidden surface removal and costs every pixel it's asked about, in a jungle most of the frame, whatever it ends up showing. So:
 	// 0 with nothing else under it, not drawn. 1 with no transparent texel under it or within 2 texels (a filter reaches that far), solid. 3 with none under it but some beside it, or a few
 	// specks, solid too, far off averaged by what's not transparent (psx_gpu_world_edge.frag). 2 the rest, cut out. One that's largely holes, a frond, a fence, is cut along its page's 16 x 16
@@ -3593,6 +3677,7 @@ void bWorldData(int image, int x, int y, int w, int h, const uint8_t *texels)
 
 void bWorldDraw(const DeadstationWorldCamera& camera, const uint16_t *cells, int count, int parts = 3)
 {
+	g.worldDrawCalls++;
 	if (!g.ready || !g.worldBuffer || count <= 0)
 		return;
 	// its pages as they are now (a texture animated)
@@ -3693,6 +3778,16 @@ void bWorldSkyLoad(const DeadstationWorldTriangle *triangles, size_t count)
 	uint8_t *map = nullptr;
 	makeBuffer(g.skyBuffer, g.skyMemory, map, count * 3 * sizeof(WorldVertex), vk::BufferUsageFlagBits::eVertexBuffer);
 	WorldVertex *out = (WorldVertex *)map;
+	// (the sky's pages decoded together first: eight to a pass)
+	{
+		static std::vector<int> gathered;
+		decodeGathering = &gathered;
+		for (size_t i = 0; i < count; i++)
+			if (triangles[i].page != 0xFFFF)
+				(void)worldSlot(triangles[i].page, triangles[i].clut);
+		decodeGathering = nullptr;
+		decodeGathered(gathered);
+	}
 	for (size_t i = 0; i < count; i++)
 	{
 		const DeadstationWorldTriangle& t = triangles[i];
@@ -3769,10 +3864,15 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 		return;
 	WorldPush push;
 	vk::Rect2D box;
-	// (each one's texture ready first: a decode ends the pass but not the frame)
+	// (each one's texture ready first, all decoded together: a decode ends the pass but not the frame)
 	uint32_t memoKey = ~0u;
 	int memoSlot = -1;
 	DeadstationWorldQuad q;
+	// (what each shows of its page marked here too, before the decodes: marked while drawing, a part not shown before made the page
+	// stale again, and it was decoded alone at its next polygon, a pass each, a dozen in a frame as a creature came into view)
+	static std::vector<int> gathered, touched;
+	decodeGathering = &gathered;
+	touched.clear();
 	for (int i = 0; i < count; i++)
 	{
 		std::memcpy(&q, bytes + (size_t)i * sizeof(q), sizeof(q));
@@ -3780,8 +3880,20 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 			continue;
 		const uint32_t pageKey = (uint32_t)q.page | (uint32_t)q.clut << 16;
 		if (pageKey != memoKey)
+		{
 			memoKey = pageKey, memoSlot = worldSlot(q.page, q.clut);
+			if (memoSlot >= 0 && std::find(touched.begin(), touched.end(), memoSlot) == touched.end())
+				touched.push_back(memoSlot);
+		}
+		if (memoSlot >= 0)
+			worldUses(memoSlot, std::min({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::min({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }),
+					std::max({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::max({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }));
 	}
+	for (int index : touched)
+		if (!g.texSlots[index].valid)
+			decodeGather(index);
+	decodeGathering = nullptr;
+	decodeGathered(gathered);
 	if (anyCpuNewer())
 		flushUploads();
 	const int si = worldScene(camera, push, box);
@@ -3882,6 +3994,7 @@ int presentVram(int dx, int dy, int w, int h)
 {
 	if (!g.ready)
 		return 0;
+	g.presentCalls++;
 	if (anyCpuNewer())
 		flushUploads();
 	dx = std::clamp(dx, 0, VramW - 1), dy = std::clamp(dy, 0, VramH - 1);
@@ -4001,6 +4114,7 @@ int presentVram(int dx, int dy, int w, int h)
 		{
 			s.cmd->writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, stampPool(s), g.current * StampsPerSlot + 1);
 			s.timed = true;
+			slotCounted(s);
 		}
 		s.cmd->end();
 		before = *s.cmd;
@@ -4148,6 +4262,8 @@ void restage()
 // read, the display in software) runs there while the module's thread waits. The module's thread is at most a frame
 // ahead. The render thread draws from its own copy of VRAM (g.mirror); PSXRecomp's (g.cpu) is written there only during
 // such a call.
+// for a sampling profiler: the render thread's id, and the top of its stack (its frames are below)
+extern "C" { volatile int deadstation_render_tid = 0; volatile uintptr_t deadstation_render_stack_hi = 0; }
 namespace rt
 {
 enum Op : uint8_t
@@ -4445,6 +4561,9 @@ void run(const std::vector<uint8_t>& batch)
 }
 void loop()
 {
+	pthread_setname_np(pthread_self(), "ds-render");
+	deadstation_render_stack_hi = (uintptr_t)__builtin_frame_address(0) + 16;
+	deadstation_render_tid = (int)syscall(SYS_gettid);
 	for (;;)
 	{
 		std::vector<uint8_t> batch;
