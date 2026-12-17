@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/klog.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -43,7 +44,18 @@ namespace
 int logTarget = -1;
 void logDrain(int from)
 {
-	char buffer[4096];
+	// on core 0 with the interrupts and below everything else: the game's threads keep to the other three (hostVideo), and a
+	// drain woken beside one of them took it off its core for milliseconds (a write to the card at every line)
+	if (sysconf(_SC_NPROCESSORS_ONLN) >= 4)
+	{
+		cpu_set_t first;
+		CPU_ZERO(&first);
+		CPU_SET(0, &first);
+		sched_setaffinity(0, sizeof(first), &first);
+	}
+	(void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 19);
+	pthread_setname_np(pthread_self(), "ds-log");
+	char buffer[16384];
 	for (;;)
 	{
 		const ssize_t n = read(from, buffer, sizeof(buffer));
@@ -69,6 +81,7 @@ struct LogThread
 		int fds[2];
 		if (pipe(fds) != 0)
 			return;
+		(void)fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);	// (room for a burst: a writer waits on the drain only past a megabyte)
 		logTarget = dup(1);
 		if (logTarget < 0)
 			return;
