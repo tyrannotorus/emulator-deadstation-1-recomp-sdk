@@ -58,8 +58,15 @@ inline void deadstation_glow_spot(std::vector<DeadstationGlow>& to, float x, flo
 	}
 }
 // A shadow on what's drawn: each spot once (the stencil), tested against the depth. darken: what's there times 128 + the
-// polygons' colour, in 255ths, as the PlayStation's shadows halve it; else no colour at all, it only marks the stencil.
+// polygons' colour, in 255ths, as the PlayStation's shadows halve it (the last polygon's first corner's: one colour a call); else no
+// colour at all, it only marks the stencil. A colour with DeadstationShadowKeep: what's there times the colour itself, in 255ths (a
+// shadow darker than half).
+constexpr uint32_t DeadstationShadowKeep = 0x80000000u;
 extern "C" void deadstation_shadows(const DeadstationGlow *polygons, size_t count, int darken);
+// A shadow shaded across: what's there times each corner's colour (in 255ths, spread across the polygon), each spot once, by the first
+// polygon over it (none where a shadow has darkened it already this frame), tested against the depth. Its polygons each a blend only
+// where they darken: the rest of a pile of them over a spot are left out before they're shaded.
+extern "C" void deadstation_shadows_shaded(const DeadstationGlow *polygons, size_t count);
 // Polygons' depths alone, no colour: what's drawn after is tested against them (after DeadstationPainted ones)
 extern "C" void deadstation_depth_only(const DeadstationGlow *polygons, size_t count);
 // Flat polygons in their rgb, over what's there, no depth
@@ -82,6 +89,7 @@ struct DeadstationWorldTriangle
 	int8_t layer;			// (DeadstationTriangle's)
 	uint16_t cell;
 	int16_t nudge;			// and this much more, in units of depth: one of two polygons lying in the same place
+	uint16_t light[3][2];	// each corner's place in the module's image 0, in 65536ths of its width and height (a light map's, say): its shaders' location 3
 };
 struct DeadstationWorldCamera
 {
@@ -114,6 +122,11 @@ struct DeadstationWorldShaders
 	size_t solidEdgeFragBytes;
 };
 extern "C" void deadstation_world_shaders(const DeadstationWorldShaders *shaders);
+// A module's own data for its world's shaders, two images: 0 RGBA8 at binding 5, sampled filtered and clamped (lights' volumes, say); 1 RGBA32F at
+// binding 6, to texelFetch (a table). Their sizes given before the first frame, as the shaders are (else 1 x 1); zeros until written. A part of one
+// written: its texels, 4 bytes each for 0, 16 for 1, row by row, copied; what's drawn from then on (and what this frame's scene drew before it) reads it.
+extern "C" void deadstation_world_data_size(int image, int w, int h);
+extern "C" void deadstation_world_data(int image, int x, int y, int w, int h, const void *texels);
 // The numbers for what's drawn from now on: solid for the mesh's solid polygons, others for what's cut out and solid quads (nullptr: zeros; what's added or blended has zeros). ownSolid: what's solid
 // drawn with the module's solid shaders.
 extern "C" void deadstation_world_numbers(const float *solid, const float *others, int ownSolid);
@@ -129,7 +142,8 @@ struct DeadstationWorldQuad
 	uint8_t uv[4][2];
 	uint8_t rgb[4][3];
 	uint16_t page, clut;
-	uint8_t raw, semi;
+	uint8_t raw, semi;		// raw: bit 0 the texture as it is (the corners' colour unused); bit 1 no texture, the corners' colour alone (128 as
+							// is; page, clut and uv unused): solid unless semi. semi: 0 solid, else 1 + the PlayStation's blend mode
 	int8_t layer;
 };
 extern "C" void deadstation_world_quads(const DeadstationWorldCamera *camera, const DeadstationWorldQuad *quads, size_t count);

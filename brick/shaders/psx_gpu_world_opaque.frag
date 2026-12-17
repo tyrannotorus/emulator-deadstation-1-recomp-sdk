@@ -20,7 +20,9 @@ void main()
 	const highp vec2 dx = dFdx(vAtlas), dy = dFdy(vAtlas);
 	const highp float texels = max(dot(dx, dx), dot(dy, dy)) * 4096.0 * 4096.0;
 	vec4 t;
-	if (texels <= 1.5)
+	if (vAtlas.x < 0.0)
+		t = vec4(1.0);	// (no texture: the corners' colour alone)
+	else if (texels <= 1.5)
 		t = texture(atlasNearest, vAtlas);
 	else if (texels <= 6.25)
 		t = texture(atlasFiltered, vAtlas);

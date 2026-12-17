@@ -19,6 +19,8 @@ void deadstation_world_load(const DeadstationWorldTriangle *, size_t, unsigned) 
 void deadstation_world_draw(const DeadstationWorldCamera *, const uint16_t *, size_t, int) {}
 void deadstation_world_animated(const int16_t *, size_t) {}
 void deadstation_world_shaders(const DeadstationWorldShaders *) {}
+void deadstation_world_data_size(int, int, int) {}
+void deadstation_world_data(int, int, int, int, int, const void *) {}
 void deadstation_world_numbers(const float *, const float *, int) {}
 void deadstation_world_sky_load(const DeadstationWorldTriangle *, size_t) {}
 void deadstation_world_sky(const DeadstationWorldCamera *) {}

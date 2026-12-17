@@ -14,6 +14,11 @@ layout(location = 0) out vec4 outColor;
 
 void main()
 {
+	if (vAtlas.x < 0.0)	// (no texture: the corners' colour alone)
+	{
+		outColor = vec4(mix(min(vMod.rgb, vec3(1.0)), world.fog.rgb, vMod.a), 0.0);
+		return;
+	}
 	const highp vec2 dx = dFdx(vAtlas), dy = dFdy(vAtlas);
 	const highp float texels = max(dot(dx, dx), dot(dy, dy)) * 4096.0 * 4096.0;
 	vec3 rgb;

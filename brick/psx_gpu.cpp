@@ -82,13 +82,16 @@ constexpr uint32_t StencilMarked = 1u << 25;	// and the one draw that darkens wh
 constexpr uint32_t PageAlpha = 1u << 26;	// drawn straight into a page (flushScene): alpha left as it's cleared, opaque. The display blends by each pixel's alpha, over black
 constexpr uint32_t CullBit = 1u << 23;	// a world's one-sided polygons: the backs not drawn
 constexpr uint32_t MirrorBit = 1u << 27;	// a world drawn by a mirrored camera (a reflection): its fronts wound the other way
+constexpr uint32_t StencilOnce = 1u << 28;	// a shaded shadow's polygons: drawn where not yet darkened, marking it darkened (deadstation_shadows_shaded)
 // A world as a mesh (native_draw.h)
 struct WorldVertex
 {
 	int16_t x, y, z, layer;
 	uint8_t u, v, flags, slot;
 	uint8_t r, g, b, a;
+	uint16_t lu, lv;	// (DeadstationWorldTriangle's light: the mesh's; 0 for the rest)
 };
+int worldDataSize[2][2] = { { 1, 1 }, { 1, 1 } };	// (a module's, deadstation_world_data_size)
 DeadstationWorldShaders worldShadersGiven {};	// (a module's, deadstation_world_shaders)
 struct WorldNumbersOp { float numbers[2][DeadstationWorldNumbers]; int ownSolid; };
 struct WorldPush
@@ -183,6 +186,8 @@ struct State
 	// and its decode queued; the queue is decoded at the frame's end in one pass over the atlas (never between the
 	// frame's drawing passes). A slot is taken back only when unused for two frames (no thrashing), and is out of date
 	// once VRAM under its page or CLUT changes (each VRAM tile's slots, 128 bits).
+	// a module's own data for its world's shaders (deadstation_world_data): 0 RGBA8, filtered; 1 RGBA32F, fetched
+	Image worldData[2];
 	Image atlas;
 	vk::Format atlasFormat = vk::Format::eR8G8B8A8Unorm;	// A1R5G5B5 where it can be drawn into: the texels exactly, half the reads
 	vk::UniqueRenderPass atlasPass, atlasDecodePass;	// (decodes: a slot's texels not loaded, every one is written)
@@ -532,10 +537,11 @@ vk::UniquePipeline buildPipeline(uint32_t key)
 			vk::PipelineVertexInputStateCreateInfo(vk::PipelineVertexInputStateCreateFlags(), binding, attributes) :
 			vk::PipelineVertexInputStateCreateInfo();
 	vk::VertexInputBindingDescription worldBinding(0, sizeof(WorldVertex), vk::VertexInputRate::eVertex);
-	vk::VertexInputAttributeDescription worldAttributes[3] = {
+	vk::VertexInputAttributeDescription worldAttributes[4] = {
 		{ 0, 0, vk::Format::eR16G16B16A16Sint, offsetof(WorldVertex, x) },
 		{ 1, 0, vk::Format::eR8G8B8A8Uint, offsetof(WorldVertex, u) },
 		{ 2, 0, vk::Format::eR8G8B8A8Unorm, offsetof(WorldVertex, r) },
+		{ 3, 0, vk::Format::eR16G16Unorm, offsetof(WorldVertex, lu) },
 	};
 	if (worldKind)
 		input = vk::PipelineVertexInputStateCreateInfo(vk::PipelineVertexInputStateCreateFlags(), worldBinding, worldAttributes);
@@ -554,6 +560,8 @@ vk::UniquePipeline buildPipeline(uint32_t key)
 		st = vk::StencilOpState(vk::StencilOp::eKeep, vk::StencilOp::eReplace, vk::StencilOp::eKeep, vk::CompareOp::eEqual, 1, 2, 2);
 	else if (key & StencilMarked)
 		st = vk::StencilOpState(vk::StencilOp::eKeep, vk::StencilOp::eInvert, vk::StencilOp::eKeep, vk::CompareOp::eEqual, 2, 3, 2);
+	else if (key & StencilOnce)	// (where bit 0 isn't, setting it: the first polygon over a spot darkens it, the rest are left out before shading)
+		st = vk::StencilOpState(vk::StencilOp::eKeep, vk::StencilOp::eReplace, vk::StencilOp::eKeep, vk::CompareOp::eNotEqual, 1, 1, 1);
 	const uint32_t depthMode = geometry ? (key >> 20) & 3 : 0;
 	const bool scene = (key & SceneBit) != 0;
 	vk::PipelineDepthStencilStateCreateInfo depthStencil(vk::PipelineDepthStencilStateCreateFlags(), depthMode != 0, depthMode == 2,
@@ -2462,15 +2470,21 @@ bool init()
 		g.samplerFiltered = d.createSamplerUnique(vk::SamplerCreateInfo(vk::SamplerCreateFlags(), vk::Filter::eLinear, vk::Filter::eLinear,
 				vk::SamplerMipmapMode::eNearest, vk::SamplerAddressMode::eClampToEdge, vk::SamplerAddressMode::eClampToEdge,
 				vk::SamplerAddressMode::eClampToEdge));
-		vk::DescriptorSetLayoutBinding bindings[5] = {
+		const vk::Format dataFormats[2] = { vk::Format::eR8G8B8A8Unorm, vk::Format::eR32G32B32A32Sfloat };
+		for (int i = 0; i < 2; i++)
+			makeImage(g.worldData[i], dataFormats[i], (uint32_t)std::max(worldDataSize[i][0], 1), (uint32_t)std::max(worldDataSize[i][1], 1),
+					U::eSampled | U::eTransferDst, vk::ImageAspectFlagBits::eColor);
+		vk::DescriptorSetLayoutBinding bindings[7] = {
 			{ 0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
 			{ 1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
 			{ 2, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
 			{ 3, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
 			{ 4, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
+			{ 5, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
+			{ 6, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eFragment },
 		};
 		g.setLayout = d.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo(vk::DescriptorSetLayoutCreateFlags(), bindings));
-		vk::DescriptorPoolSize poolSize(vk::DescriptorType::eCombinedImageSampler, 5);
+		vk::DescriptorPoolSize poolSize(vk::DescriptorType::eCombinedImageSampler, 7);
 		g.pool = d.createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlags(), 1, poolSize));
 		g.set = d.allocateDescriptorSets(vk::DescriptorSetAllocateInfo(*g.pool, *g.setLayout))[0];
 		vk::DescriptorImageInfo rawInfo(*g.sampler, *g.raw.view, vk::ImageLayout::eGeneral);
@@ -2478,12 +2492,16 @@ bool init()
 		vk::DescriptorImageInfo atlasInfo(*g.sampler, *g.atlas.view, vk::ImageLayout::eGeneral);
 		vk::DescriptorImageInfo atlasFilteredInfo(*g.samplerFiltered, *g.atlas.view, vk::ImageLayout::eGeneral);
 		// the atlas again for the lean path's normalized fetches (the same nearest, clamped sampler), and filtered for what's far off in a world's mesh
-		vk::WriteDescriptorSet writes[5] = {
+		vk::DescriptorImageInfo dataInfo(*g.samplerFiltered, *g.worldData[0].view, vk::ImageLayout::eGeneral);
+		vk::DescriptorImageInfo tableInfo(*g.sampler, *g.worldData[1].view, vk::ImageLayout::eGeneral);
+		vk::WriteDescriptorSet writes[7] = {
 			{ g.set, 0, 0, vk::DescriptorType::eCombinedImageSampler, rawInfo },
 			{ g.set, 1, 0, vk::DescriptorType::eCombinedImageSampler, scaledInfo },
 			{ g.set, 2, 0, vk::DescriptorType::eCombinedImageSampler, atlasInfo },
 			{ g.set, 3, 0, vk::DescriptorType::eCombinedImageSampler, atlasInfo },
 			{ g.set, 4, 0, vk::DescriptorType::eCombinedImageSampler, atlasFilteredInfo },
+			{ g.set, 5, 0, vk::DescriptorType::eCombinedImageSampler, dataInfo },
+			{ g.set, 6, 0, vk::DescriptorType::eCombinedImageSampler, tableInfo },
 		};
 		d.updateDescriptorSets(writes, nullptr);
 		vk::PushConstantRange push(vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eFragment, 0, sizeof(Push));
@@ -2531,6 +2549,26 @@ bool init()
 			makeBuffer(s.staging, s.stagingMemory, s.stagingMap, StagingBytes, vk::BufferUsageFlagBits::eTransferSrc);
 		}
 		makeBuffer(g.readback, g.readbackMemory, g.readbackMap, (vk::DeviceSize)VramW * VramH * 2, vk::BufferUsageFlagBits::eTransferDst);
+		{
+			// the module's data images: general, and zeros, before anything reads them
+			vk::UniqueCommandBuffer cmd = std::move(d.allocateCommandBuffersUnique(
+					vk::CommandBufferAllocateInfo(*g.commandPool, vk::CommandBufferLevel::ePrimary, 1))[0]);
+			vk::UniqueFence fence = d.createFenceUnique(vk::FenceCreateInfo());
+			cmd->begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+			for (Image& im : g.worldData)
+			{
+				const vk::ImageSubresourceRange all(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+				const vk::ImageMemoryBarrier b(vk::AccessFlags(), vk::AccessFlagBits::eTransferWrite, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
+						VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, *im.image, all);
+				cmd->pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlags(), nullptr, nullptr, b);
+				cmd->clearColorImage(*im.image, vk::ImageLayout::eGeneral, vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 0.f }), all);
+			}
+			barrier(*cmd);
+			cmd->end();
+			const vk::CommandBuffer c = *cmd;
+			hostVideo().submit(&c, 1, *fence);
+			(void)d.waitForFences(*fence, true, 3000000000ull);
+		}
 
 		// the native scene: a PlayStation's 4:3, the largest the screen holds (Panel::picture: all of the Brick's 1024 x 768 and an
 		// RG40XXH's 640 x 480, 640 x 480 of an RG SP's 720 x 480), a depth format; blits between it and VRAM (scaled both ways,
@@ -3016,7 +3054,7 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 {
 	if (!g.ready || count <= 0)
 		return;
-	const bool shadow = mode == 2 || mode == 3;
+	const bool shadow = mode == 2 || mode == 3 || mode == 6;
 	if (shadow && !g.stencilOn)
 	{
 		// (the scene's stencil, as the PlayStation's mask bit has it)
@@ -3082,8 +3120,8 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 	}
 	// added: the PlayStation's blend mode 1
 	constexpr uint32_t Added = 1 + 1;
-	const uint32_t blendKey = mode == 5 ? 0u : mode >= 2 ? (uint32_t)BlockBlend : Added;
-	const uint32_t key = (mode == 2 ? StencilMark : 0u) | Flat | blendKey << 4 | SceneBit | (shadow ? 3u << 8 | 1u << 12 : stencilBits()) | (mode == 4 ? 2u << 20 : anyDepth ? 1u << 20 : 0u);
+	const uint32_t blendKey = mode == 5 ? 0u : mode == 6 ? (uint32_t)DarkenBlend : mode >= 2 ? (uint32_t)BlockBlend : Added;
+	const uint32_t key = (mode == 2 ? StencilMark : mode == 6 ? StencilOnce : 0u) | Flat | blendKey << 4 | SceneBit | (shadow ? 3u << 8 | 1u << 12 : stencilBits()) | (mode == 4 ? 2u << 20 : anyDepth ? 1u << 20 : 0u);
 	g.sceneDraws.push_back({ si, first, (uint32_t)count * 3, key, box, p, false, 0 });
 	// A shadow: hundreds of polygons over each other, each one a blended object to this GPU if it were darkened as it's drawn: 8 ms a frame close up. So they only mark the stencil,
 	// which runs no shader, and one quad over them darkens what they marked.
@@ -3097,8 +3135,10 @@ void bulkGlows(const uint8_t *bytes, int count, int mode)
 			Vertex& v = quadVertices[j];
 			v = Vertex {};
 			v.x = xs[j], v.y = ys[j];
-			// (what's there times 128 + the polygons' colour, in 255ths: colour 0 leaves half of it, a paler one more)
-			v.r = (uint8_t)std::min(128u + (shadowRgb & 255), 255u), v.g = (uint8_t)std::min(128u + ((shadowRgb >> 8) & 255), 255u), v.b = (uint8_t)std::min(128u + ((shadowRgb >> 16) & 255), 255u);
+			// (what's there times 128 + the polygons' colour, in 255ths: colour 0 leaves half of it, a paler one more; with
+			// DeadstationShadowKeep, times the colour itself: darker than half)
+			const uint32_t lift = (shadowRgb & DeadstationShadowKeep) != 0 ? 0u : 128u;
+			v.r = (uint8_t)std::min(lift + (shadowRgb & 255), 255u), v.g = (uint8_t)std::min(lift + ((shadowRgb >> 8) & 255), 255u), v.b = (uint8_t)std::min(lift + ((shadowRgb >> 16) & 255), 255u);
 			v.depth = 0, v.w = 1.f;
 		}
 		const uint32_t quadFirst = (uint32_t)(s->vertexUsed / sizeof(Vertex));
@@ -3374,7 +3414,7 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 			worldUses(slotFor[i], ua, va, ub, vb);
 		}
 		const auto vertexOf = [&](int n) {
-			return WorldVertex { t.p[n][0], t.p[n][1], t.p[n][2], (int16_t)((int)t.layer * 32 + t.nudge), t.uv[n][0], t.uv[n][1], (uint8_t)(t.raw ? 1 : 0), (uint8_t)slotFor[i], t.rgb[n][0], t.rgb[n][1], t.rgb[n][2], 0 };
+			return WorldVertex { t.p[n][0], t.p[n][1], t.p[n][2], (int16_t)((int)t.layer * 32 + t.nudge), t.uv[n][0], t.uv[n][1], (uint8_t)(t.raw ? 1 : 0), (uint8_t)slotFor[i], t.rgb[n][0], t.rgb[n][1], t.rgb[n][2], 0, t.light[n][0], t.light[n][1] };
 		};
 		const int u0 = std::min({ t.uv[0][0], t.uv[1][0], t.uv[2][0] }), u1 = std::max({ t.uv[0][0], t.uv[1][0], t.uv[2][0] });
 		const int v0 = std::min({ t.uv[0][1], t.uv[1][1], t.uv[2][1] }), v1 = std::max({ t.uv[0][1], t.uv[1][1], t.uv[2][1] });
@@ -3426,6 +3466,8 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 			out.r = (uint8_t)std::clamp((int)std::lround(b0 * t.rgb[0][0] + b1 * t.rgb[1][0] + b2 * t.rgb[2][0]), 0, 255);
 			out.g = (uint8_t)std::clamp((int)std::lround(b0 * t.rgb[0][1] + b1 * t.rgb[1][1] + b2 * t.rgb[2][1]), 0, 255);
 			out.b = (uint8_t)std::clamp((int)std::lround(b0 * t.rgb[0][2] + b1 * t.rgb[1][2] + b2 * t.rgb[2][2]), 0, 255);
+			out.lu = (uint16_t)std::clamp((int)std::lround(b0 * t.light[0][0] + b1 * t.light[1][0] + b2 * t.light[2][0]), 0, 65535);
+			out.lv = (uint16_t)std::clamp((int)std::lround(b0 * t.light[0][1] + b1 * t.light[1][1] + b2 * t.light[2][1]), 0, 65535);
 			return out;
 		};
 		struct UV { double u, v; };
@@ -3524,6 +3566,31 @@ void worldLook(WorldPush& push, int which = 0)
 }
 
 // the cells in view: a draw for each run of cells next to each other in the buffer, of each kind
+// part of a module's data image, its texels (4 bytes each, or 16): copied in now, outside any pass, so whatever reads it after (the
+// scene's draws, recorded and not yet run, too) has it
+void bWorldData(int image, int x, int y, int w, int h, const uint8_t *texels)
+{
+	if (!g.ready || image < 0 || image > 1 || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > worldDataSize[image][0] || y + h > worldDataSize[image][1])
+		return;
+	const vk::DeviceSize bytes = (vk::DeviceSize)w * h * (image != 0 ? 16 : 4);
+	if (bytes > StagingBytes)
+		return;
+	endPass();
+	Slot *s = &slot();
+	s->stagingUsed = (s->stagingUsed + 15) & ~(vk::DeviceSize)15;
+	if (s->stagingUsed + bytes > StagingBytes)
+	{
+		submit();
+		s = &slot();
+	}
+	std::memcpy(s->stagingMap + s->stagingUsed, texels, (size_t)bytes);
+	const vk::BufferImageCopy copy(s->stagingUsed, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
+			{ x, y, 0 }, { (uint32_t)w, (uint32_t)h, 1 });
+	s->cmd->copyBufferToImage(*s->staging, *g.worldData[image].image, vk::ImageLayout::eGeneral, copy);
+	s->stagingUsed += bytes;
+	barrier(*s->cmd);
+}
+
 void bWorldDraw(const DeadstationWorldCamera& camera, const uint16_t *cells, int count, int parts = 3)
 {
 	if (!g.ready || !g.worldBuffer || count <= 0)
@@ -3709,6 +3776,8 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 	for (int i = 0; i < count; i++)
 	{
 		std::memcpy(&q, bytes + (size_t)i * sizeof(q), sizeof(q));
+		if ((q.raw & 2) != 0)	// (its colour alone: no page)
+			continue;
 		const uint32_t pageKey = (uint32_t)q.page | (uint32_t)q.clut << 16;
 		if (pageKey != memoKey)
 			memoKey = pageKey, memoSlot = worldSlot(q.page, q.clut);
@@ -3733,7 +3802,7 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 	int pushAddedAt = (int)g.worldPushes.size();
 	g.worldPushes.push_back(pushAdded);
 	Slot *s = &slot();
-	s->vertexUsed = (s->vertexUsed + sizeof(WorldVertex) - 1) & ~(vk::DeviceSize)(sizeof(WorldVertex) - 1);
+	s->vertexUsed = (s->vertexUsed + sizeof(WorldVertex) - 1) / sizeof(WorldVertex) * sizeof(WorldVertex);
 	memoKey = ~0u;
 	uint32_t runKey = ~0u, runFirst = 0, runCount = 0;
 	uint8_t memoClass = 7;
@@ -3751,31 +3820,39 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 	for (int i = 0; i < count; i++)
 	{
 		std::memcpy(&q, bytes + (size_t)i * sizeof(q), sizeof(q));
-		const uint32_t pageKey = (uint32_t)q.page | (uint32_t)q.clut << 16;
-		if (pageKey != memoKey)
+		// (raw's bit 1: its colour alone, no texture: solid unless blended, whatever's on any page)
+		const bool colourOnly = (q.raw & 2) != 0;
+		int slotHere = 0;
+		uint8_t classHere = 0;
+		if (!colourOnly)
 		{
-			memoKey = pageKey;
-			memoSlot = worldSlot(q.page, q.clut);
-			memoClass = memoSlot >= 0 ? g.texSlots[memoSlot].texels : 7;
+			const uint32_t pageKey = (uint32_t)q.page | (uint32_t)q.clut << 16;
+			if (pageKey != memoKey)
+			{
+				memoKey = pageKey;
+				memoSlot = worldSlot(q.page, q.clut);
+				memoClass = memoSlot >= 0 ? g.texSlots[memoSlot].texels : 7;
+			}
+			if (memoSlot < 0)
+				continue;
+			worldUses(memoSlot, std::min({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::min({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }),
+					std::max({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::max({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }));
+			slotHere = memoSlot, classHere = memoClass;
 		}
-		if (memoSlot < 0)
-			continue;
-		worldUses(memoSlot, std::min({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::min({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }),
-				std::max({ q.uv[0][0], q.uv[1][0], q.uv[2][0], q.uv[3][0] }), std::max({ q.uv[0][1], q.uv[1][1], q.uv[2][1], q.uv[3][1] }));
 		if (s->vertexUsed + 6 * sizeof(WorldVertex) > VertexBytes)
 		{
 			endRun();
 			submit();
 			s = &slot();
-			s->vertexUsed = (s->vertexUsed + sizeof(WorldVertex) - 1) & ~(vk::DeviceSize)(sizeof(WorldVertex) - 1);
+			s->vertexUsed = (s->vertexUsed + sizeof(WorldVertex) - 1) / sizeof(WorldVertex) * sizeof(WorldVertex);
 			pushAt = (int)g.worldPushes.size();
 			g.worldPushes.push_back(push);
 			pushAddedAt = (int)g.worldPushes.size();
 			g.worldPushes.push_back(pushAdded);
 		}
 		// blended only if the page has texels that are; what's cut out, cut out
-		const bool blended = q.semi != 0 && (memoClass == 7 || (memoClass & 4));
-		const bool cutOut = (memoClass & 1) != 0 || memoClass == 7;
+		const bool blended = q.semi != 0 && (colourOnly || classHere == 7 || (classHere & 4));
+		const bool cutOut = !colourOnly && ((classHere & 1) != 0 || classHere == 7);
 		const uint32_t key = (blended ? World | (uint32_t)q.semi << 4 | 1u << 20 : (own ? (cutOut ? WorldOwnEdge : WorldOwnSolid) : cutOut ? World : WorldOpaque) | 2u << 20) | SceneBit | stencilBits();
 		if (key != runKey || runCount == 0)
 		{
@@ -3789,7 +3866,7 @@ void bWorldQuads(const DeadstationWorldCamera& camera, const uint8_t *bytes, int
 		for (int j = 0; j < 6; j++)
 		{
 			const int n = Order[j];
-			built[j] = { q.p[n][0], q.p[n][1], q.p[n][2], (int16_t)((int)q.layer * 32), q.uv[n][0], q.uv[n][1], (uint8_t)(q.raw ? 1 : 0), (uint8_t)memoSlot, q.rgb[n][0], q.rgb[n][1], q.rgb[n][2], size };
+			built[j] = { q.p[n][0], q.p[n][1], q.p[n][2], (int16_t)((int)q.layer * 32), q.uv[n][0], q.uv[n][1], (uint8_t)(colourOnly ? 2 : q.raw ? 1 : 0), (uint8_t)slotHere, q.rgb[n][0], q.rgb[n][1], q.rgb[n][2], size };
 		}
 		std::memcpy(s->vertexMap + s->vertexUsed, built, sizeof(built));
 		s->vertexUsed += sizeof(built);
@@ -4077,7 +4154,7 @@ enum Op : uint8_t
 {
 	OpFilter, OpSemi, OpMask, OpWindow, OpFrameIs3D, OpTriangles, OpWorldDraw, OpWorldSky, OpWorldQuads, OpFog, OpSceneWhole, OpWorldLights, OpGlows, OpTint, OpModulation, OpFill, OpCopy, OpFlatTri, OpGouraudTri, OpTexTri, OpShadedTexTri,
 	OpFlatRect, OpTexRect, OpTexRectScaled, OpLine, OpShadedLine, OpVramWrite, OpTransferIn, OpArea, OpPresentVram,
-	OpPresentCpu, OpPresentBlank, OpCall, OpInit, OpTriDepth, OpPrecise
+	OpPresentCpu, OpPresentBlank, OpCall, OpInit, OpTriDepth, OpPrecise, OpWorldData
 };
 struct F4 { int on; float z0, z1, z2; };
 struct FogOp { float nearZ, farZ, most, r, g, b; };
@@ -4317,6 +4394,14 @@ void run(const std::vector<uint8_t>& batch)
 			break;
 		}
 		case OpArea: { const I4 a = get<I4>(p); bSetArea(a.a, a.b, a.c, a.d); break; }
+		case OpWorldData:
+		{
+			const I4 a = get<I4>(p);
+			const int image = a.a >> 24, x = a.a & 0xFFFFFF;
+			bWorldData(image, x, a.b, a.c, a.d, p);
+			p += (size_t)a.c * a.d * (image != 0 ? 16 : 4);
+			break;
+		}
 		case OpPresentVram:
 		case OpPresentCpu:
 		case OpPresentBlank:
@@ -4859,6 +4944,10 @@ extern "C" void deadstation_shadows(const DeadstationGlow *polygons, size_t coun
 {
 	putGlows(polygons, count, darken != 0 ? 2 : 3);
 }
+extern "C" void deadstation_shadows_shaded(const DeadstationGlow *polygons, size_t count)
+{
+	putGlows(polygons, count, 6);
+}
 extern "C" void deadstation_flat(const DeadstationGlow *polygons, size_t count)
 {
 	putGlows(polygons, count, 5);
@@ -4877,6 +4966,24 @@ extern "C" void deadstation_world_load(const DeadstationWorldTriangle *triangles
 }
 // (to measure with, by a module: kinds of the mesh left out, by bit)
 int deadstation_world_skip = 0;
+extern "C" void deadstation_world_data_size(int image, int w, int h)
+{
+	if (image >= 0 && image <= 1 && w > 0 && h > 0 && w <= 4096 && h <= 4096)
+		worldDataSize[image][0] = w, worldDataSize[image][1] = h;
+}
+extern "C" void deadstation_world_data(int image, int x, int y, int w, int h, const void *texels)
+{
+	if (image < 0 || image > 1 || w <= 0 || h <= 0 || texels == nullptr)
+		return;
+	if (rt::on)
+	{
+		rt::put(rt::OpWorldData, rt::I4 { (image << 24) | (x & 0xFFFFFF), y, w, h });
+		rt::putBytes(texels, (size_t)w * h * (image != 0 ? 16 : 4));
+		rt::bounded();
+		return;
+	}
+	bWorldData(image, x, y, w, h, (const uint8_t *)texels);
+}
 extern "C" void deadstation_world_shaders(const DeadstationWorldShaders *shaders)
 {
 	worldShadersGiven = *shaders;
