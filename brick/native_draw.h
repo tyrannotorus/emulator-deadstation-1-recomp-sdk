@@ -98,8 +98,15 @@ struct DeadstationWorldCamera
 	float drawX, drawY;		// and the screen in VRAM
 };
 extern "C" void deadstation_world_load(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells);
+// The same without the wait, for another mesh while one's being drawn: made ready beside it (most of it on a thread of its own; its textures as VRAM
+// has them now, so after they're loaded), asked after, and then the one drawn from that point on. The triangles are the caller's to keep as they are until it's ready.
+// One at a time: asked for again, the one before is dropped once it's done.
+extern "C" void deadstation_world_load_ahead(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells);
+extern "C" int deadstation_world_ahead_ready(void);
+extern "C" void deadstation_world_show(void);
 // The cells (ascending), lit by the tint (deadstation_tint), in order with what's drawn.
-// parts: 1 what's solid, 2 what's cut out, near to far; with 4, the camera is mirrored (a reflection: r's determinant negative), its polygons' fronts wound the other way. The cells near to far. (Solid first and the sky next, for what's behind it to cost nothing; then what's cut out.)
+// parts: 1 what's solid, 2 what's cut out, near to far; with 4, the camera is mirrored (a reflection: r's determinant negative), its polygons' fronts wound the other way; with 8, only its depth is drawn, no colour;
+// with 16, what's as near as the depth already there is mixed over the colour by the alpha its fragment shader gives (the depth and the mask bit left as they are). The cells near to far. (Solid first and the sky next, for what's behind it to cost nothing; then what's cut out.)
 extern "C" void deadstation_world_draw(const DeadstationWorldCamera *camera, const uint16_t *cells, size_t count, int parts);
 // Kinds of the mesh left out, by bit (0 solid, 1 cut out, 2 and 3 the same two-sided, 4 and 5 solid edges): a module measuring what each costs the GPU
 extern int deadstation_world_skip;

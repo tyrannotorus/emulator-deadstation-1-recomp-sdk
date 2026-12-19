@@ -45,10 +45,12 @@ void (*psx_gpu_triangle_source_hook)(uint32_t addr) = nullptr;
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <stdexcept>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -104,12 +106,15 @@ struct WorldPush
 };
 constexpr vk::Format SceneFormat = vk::Format::eB8G8R8A8Unorm;	// a page's (Panel::format()): a whole frame is drawn straight into one
 constexpr int BlockBlend = 6;	// no colour: it only marks the stencil (deadstation_shadows)
+constexpr int OverBlend = 8;	// mixed over what's there by the fragment's alpha; the mask bit there kept (deadstation_world_draw's parts 16)
 constexpr int DarkenBlend = 7;	// what's there times the colour: a shadow, which can't lighten what's darker than it
 // the texture cache: texture pages decoded (through their CLUTs) into 256 x 256 slots of an RGBA atlas, so a textured
 // fragment takes one fetch, not two dependent ones and the decoding (psx_gpu_cached.frag)
 // 256 slots: a busy 3D scene uses more than 128 pages through their CLUTs, and with 128 the least recently used were decoded again every frame
 constexpr int AtlasW = 4096, AtlasH = 4096, TexSlots = (AtlasW / 256) * (AtlasH / 256);
 constexpr int SlotWords = TexSlots / 64;
+constexpr uint32_t WorldOldFrames = 8;		// a mesh taken out of use: its buffer freed after this many frames (the GPU at most Slots behind, and the panel's pages)
+constexpr uint32_t WorldKeptFrames = 60;	// and the pages of what moves in a world kept past a new mesh, when used this lately
 static_assert(TexSlots == 256, "slot masks are four words");
 // decodes a frame at most (the rest stay queued, their pages drawn from VRAM meanwhile): no frame takes a burst
 constexpr int DecodesPerFrame = 3;
@@ -187,7 +192,11 @@ struct State
 	vk::UniqueDeviceMemory worldMemory;
 	struct WorldRun { uint32_t first = 0, count = 0; };
 	std::vector<WorldRun> worldRuns[6];
-	std::vector<int> worldSlots;
+	std::vector<int> worldSlots, skySlots;
+	// (the last mesh's buffer, till the GPU's done with it)
+	vk::UniqueDeviceMemory worldOldMemory;
+	vk::UniqueBuffer worldOldBuffer;
+	uint32_t worldOldFrame = 0;
 	bool takingForWorld = false;
 	std::vector<WorldPush> worldPushes;
 	// the texture cache. A page through a CLUT not in it is drawn from VRAM (psx_gpu_tex)
@@ -219,6 +228,7 @@ struct State
 		uint16_t clearCells[16] = {};	// 16 rows of 16 bits: the 16 x 16 texel cells with a transparent texel
 		uint16_t usedCells[16] = {};	// a world's page: those its polygons show, the rest of the page's changes nobody sees
 		bool usedElsewhere = false;		// a world's page something else draws from too
+		uint32_t worldFrame = 0;		// when something of the world last asked for it (worldSlot)
 	} texSlots[TexSlots];
 	std::unordered_map<uint32_t, int> texSlotOf;
 	uint64_t tileSlots[1024][SlotWords] = {};
@@ -510,6 +520,13 @@ vk::PipelineColorBlendAttachmentState blendState(int blend)
 		b.colorWriteMask = vk::ColorComponentFlags();
 		return b;
 	}
+	if (blend == OverBlend)
+	{
+		b.blendEnable = true;
+		b.srcColorBlendFactor = F::eSrcAlpha, b.dstColorBlendFactor = F::eOneMinusSrcAlpha, b.colorBlendOp = vk::BlendOp::eAdd;
+		b.srcAlphaBlendFactor = F::eZero, b.dstAlphaBlendFactor = F::eOne, b.alphaBlendOp = vk::BlendOp::eAdd;
+		return b;
+	}
 	if (blend == DarkenBlend)
 	{
 		b.blendEnable = true;
@@ -608,7 +625,9 @@ vk::UniquePipeline buildPipeline(uint32_t key)
 			{ constants, constants, constants, constants });
 	vk::DynamicState dynamics[2] = { vk::DynamicState::eViewport, vk::DynamicState::eScissor };
 	vk::PipelineDynamicStateCreateInfo dynamic(vk::PipelineDynamicStateCreateFlags(), dynamics);
-	vk::GraphicsPipelineCreateInfo info(vk::PipelineCreateFlags(), stages, &input, &assembly, nullptr, &viewport, &raster, &multisample,
+	// (a world drawn for its depth alone, deadstation_world_draw's parts 8: no fragment shader, nothing in them is cut out)
+	const vk::ArrayProxyNoTemporaries<const vk::PipelineShaderStageCreateInfo> used(worldKind && blend == BlockBlend ? 1u : 2u, stages);
+	vk::GraphicsPipelineCreateInfo info(vk::PipelineCreateFlags(), used, &input, &assembly, nullptr, &viewport, &raster, &multisample,
 			depthState ? &depthStencil : nullptr, &blendInfo, &dynamic, worldKind ? *g.worldLayout : *g.layout,
 			scene ? *g.scenePasses[0] : kind == Pack ? *g.packPass : kind == Decode ? *g.atlasPass : stencilPass ? *g.drawPass :
 			*g.colorPass, 0);
@@ -1665,28 +1684,34 @@ int cachedSlot(uint32_t depth, uint16_t page, uint16_t clutX, uint16_t clutY)
 // what a cached page's texels are, read from the renderer's VRAM copy through the CLUT: bit 0 transparent (0x0000),
 // 1 opaque (STP 0), 2 semi-transparent (STP 1); 7 when not known (VRAM there drawn by the GPU since the copy was read
 // back)
-uint8_t texelClasses(uint32_t depth, uint16_t page, uint16_t clutX, uint16_t clutY, uint16_t *clearCells, bool uploadedOnly = false)
+uint8_t texelClasses(uint32_t depth, uint16_t page, uint16_t clutX, uint16_t clutY, uint16_t *clearCells, bool uploadedOnly = false, const uint16_t *vram = nullptr)
 {
+	// (vram: a copy to read them from, else the renderer's)
+	if (vram == nullptr)
+		vram = g.mirror;
 	// (clearCells: 16 rows of 16 bits: the page's 16 x 16 texel cells with a transparent texel in them)
 	std::fill(clearCells, clearCells + 16, 0xFFFF);
 	const PageArea a = pageArea(depth, page, clutX, clutY);
 	bool drawn = false;
 	const auto gpu = [&](int t) { drawn = drawn || ((g.gpuNewer[t >> 6] >> (t & 63)) & 1); };
-	tiles(a.px, a.py, a.pw, 256, gpu);
-	if (a.cw > 0)
-		tiles(a.cx, a.cy, a.cw, 1, gpu);
-	if ((drawn && !uploadedOnly) || g.mirror == nullptr)
+	if (!uploadedOnly)
+	{
+		tiles(a.px, a.py, a.pw, 256, gpu);
+		if (a.cw > 0)
+			tiles(a.cx, a.cy, a.cw, 1, gpu);
+	}
+	if (drawn || vram == nullptr)
 		return 7;
 	auto kind = [](uint16_t t) -> uint8_t { return t == 0 ? 1 : (t & 0x8000) ? 4 : 2; };
 	uint8_t clut[256] = {};
 	if (depth < 2)
 		for (int i = 0; i < (depth == 0 ? 16 : 256); i++)
-			clut[i] = kind(g.mirror[a.cy * VramW + ((a.cx + i) & (VramW - 1))]);
+			clut[i] = kind(vram[a.cy * VramW + ((a.cx + i) & (VramW - 1))]);
 	std::fill(clearCells, clearCells + 16, 0);
 	uint8_t cls = 0;
 	for (int v = 0; v < 256; v++)
 	{
-		const uint16_t *row = &g.mirror[(a.py + v) * VramW];
+		const uint16_t *row = &vram[(a.py + v) * VramW];
 		uint16_t &cells = clearCells[v >> 4];
 		const auto note = [&](int u, uint8_t c) {
 			cls |= c;
@@ -3302,8 +3327,10 @@ int bWideDump(uint32_t *, int, int *, int *, int) { return 0; }
 
 std::vector<uint32_t> black(64 * 64, 0);
 
+void worldAheadDrop();
 void shutdownGpu()
 {
+	worldAheadDrop();
 	if (!g.ready)
 		return;
 	submit();
@@ -3343,6 +3370,7 @@ int worldSlot(uint16_t page, uint16_t clut)
 		g.texSlots[have->second].usedElsewhere = false;
 		g.worldSlots.push_back(have->second);
 	}
+	g.texSlots[have->second].worldFrame = g.texFrame;
 	if (!g.texSlots[have->second].valid)
 	{
 		if (decodeGathering != nullptr)
@@ -3354,17 +3382,17 @@ int worldSlot(uint16_t page, uint16_t clut)
 }
 
 // How many of a page's texels are transparent, over any rectangle of it at once: a table of the running count (0..256 each way)
-void pageClearCounts(int depth, uint16_t page, uint16_t clutX, uint16_t clutY, std::vector<uint32_t>& counts)
+void pageClearCounts(int depth, uint16_t page, uint16_t clutX, uint16_t clutY, std::vector<uint32_t>& counts, const uint16_t *vram)
 {
 	counts.assign(257 * 257, 0);
 	const PageArea a = pageArea((uint32_t)depth, page, clutX, clutY);
 	bool clut[256] = {};
 	if (depth < 2)
 		for (int i = 0; i < (depth == 0 ? 16 : 256); i++)
-			clut[i] = g.mirror[a.cy * VramW + ((a.cx + i) & (VramW - 1))] == 0;
+			clut[i] = vram[a.cy * VramW + ((a.cx + i) & (VramW - 1))] == 0;
 	for (int v = 0; v < 256; v++)
 	{
-		const uint16_t *row = &g.mirror[(a.py + v) * VramW];
+		const uint16_t *row = &vram[(a.py + v) * VramW];
 		uint32_t along = 0;
 		for (int u = 0; u < 256; u++)
 		{
@@ -3382,30 +3410,41 @@ void pageClearCounts(int depth, uint16_t page, uint16_t clutX, uint16_t clutY, s
 }
 
 // A world's mesh (native_draw.h): its polygons into their buffer, by kind and cell, each naming the atlas slot it'll always find its texture in
-void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells)
+// A world's mesh as it's made of its triangles: its pages given their slots (worldPages, the render thread), its polygons sorted and put in a
+// buffer of its own (worldMake, any thread), then the one drawn (worldTake, the render thread)
+struct WorldMesh
 {
-	if (!g.ready)
-		return;
-	submit();
-	g.dev.device.waitIdle();
-	g.worldBuffer.reset();
-	g.worldMemory.reset();
-	for (auto& t : g.texSlots)
-		t.kept = false;
-	g.worldSlots.clear();
-	for (auto& runs : g.worldRuns)
-		runs.assign(cells, State::WorldRun {});
-	if (count == 0)
-		return;
-	if (anyCpuNewer())
-		flushUploads();
+	struct Page
+	{
+		bool used = false;
+		uint8_t texels = 7;
+		uint16_t page = 0, clutX = 0, clutY = 0;
+		uint32_t depth = 0;
+		uint16_t clearCells[16] = {}, usedCells[16] = {};	// (TexSlot's)
+	};
+	const DeadstationWorldTriangle *triangles = nullptr;
+	size_t count = 0;
+	unsigned cells = 0;
+	std::vector<uint16_t> vram;			// the textures as they were as it was begun
+	std::vector<int16_t> animated;		// (State::animatedRects)
+	std::vector<int> slotFor;			// each triangle's
+	std::vector<Page> pages;			// by slot
+	vk::UniqueDeviceMemory memory;
+	vk::UniqueBuffer buffer;
+	std::vector<State::WorldRun> runs[6];
+};
+
+void worldPages(WorldMesh& m)
+{
+	m.pages.assign(TexSlots, {});
+	m.slotFor.assign(m.count, -1);
+	m.animated = g.animatedRects;
 	std::unordered_map<uint32_t, int> slotOf;
-	std::vector<int> slotFor(count);
 	static std::vector<int> gathered;	// (its pages decoded together after: eight to a pass, not a pass each)
 	decodeGathering = &gathered;
-	for (size_t i = 0; i < count; i++)
+	for (size_t i = 0; i < m.count; i++)
 	{
-		const DeadstationWorldTriangle& t = triangles[i];
+		const DeadstationWorldTriangle& t = m.triangles[i];
 		const uint32_t pageKey = (uint32_t)t.page | (uint32_t)t.clut << 16;
 		auto found = slotOf.find(pageKey);
 		if (found == slotOf.end())
@@ -3413,17 +3452,36 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 			found = slotOf.emplace(pageKey, worldSlot(t.page, t.clut)).first;
 			if (found->second >= 0)
 			{
-				// (A page's texels are what was uploaded to it, in the CPU's copy, whatever's been drawn elsewhere in its tiles since VRAM was last read, and a game that never reads VRAM back
-				// never clears those marks: without this every page would count as unknown, and every polygon be drawn as cut out. Reading it back is no answer: that packs what's in the
-				// scaled image over the pages.)
 				auto& info = g.texSlots[found->second];
-				info.texels = texelClasses(info.depth, info.page, info.clutX, info.clutY, info.clearCells, true);
+				WorldMesh::Page& page = m.pages[found->second];
+				page.used = true, page.depth = info.depth, page.page = info.page, page.clutX = info.clutX, page.clutY = info.clutY;
+				// (till it's the one drawn, which parts of them it shows isn't known: all of them kept current)
+				std::fill(std::begin(info.usedCells), std::end(info.usedCells), 0xFFFF);
 			}
 		}
-		slotFor[i] = found->second;
+		m.slotFor[i] = found->second;
 	}
 	decodeGathering = nullptr;
 	decodeGathered(gathered);
+	m.vram.assign(g.mirror, g.mirror + (size_t)VramW * VramH);
+}
+
+void worldMake(WorldMesh& m)
+{
+	const DeadstationWorldTriangle *const triangles = m.triangles;
+	const size_t count = m.count;
+	const unsigned cells = m.cells;
+	const std::vector<int>& slotFor = m.slotFor;
+	// (A page's texels are what was uploaded to it, in the CPU's copy, whatever's been drawn elsewhere in its tiles since VRAM was last read, and a game that never reads VRAM back
+	// never clears those marks: without this every page would count as unknown, and every polygon be drawn as cut out. Reading it back is no answer: that packs what's in the
+	// scaled image over the pages.)
+	std::vector<std::vector<uint32_t>> clearCountsOf(TexSlots);
+	for (size_t slot = 0; slot < m.pages.size(); slot++)
+		if (WorldMesh::Page& page = m.pages[slot]; page.used)
+		{
+			page.texels = texelClasses(page.depth, page.page, page.clutX, page.clutY, page.clearCells, true, m.vram.data());
+			pageClearCounts((int)page.depth, page.page, page.clutX, page.clutY, clearCountsOf[slot], m.vram.data());
+		}
 	// Each polygon by what it shows. A discard turns off this GPU's hidden surface removal and costs every pixel it's asked about, in a jungle most of the frame, whatever it ends up showing. So:
 	// 0 with nothing else under it, not drawn. 1 with no transparent texel under it or within 2 texels (a filter reaches that far), solid. 3 with none under it but some beside it, or a few
 	// specks, solid too, far off averaged by what's not transparent (psx_gpu_world_edge.frag). 2 the rest, cut out. One that's largely holes, a frond, a fence, is cut along its page's 16 x 16
@@ -3438,30 +3496,23 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 	};
 	std::vector<Piece> pieces;
 	pieces.reserve(count + count / 4);
-	std::unordered_map<int, std::vector<uint32_t>> clearCountsOf;
-	for (const auto& found : slotOf)
-		if (found.second >= 0 && clearCountsOf.find(found.second) == clearCountsOf.end())
-		{
-			const auto& info = g.texSlots[found.second];
-			pageClearCounts((int)info.depth, info.page, info.clutX, info.clutY, clearCountsOf[found.second]);
-		}
 	size_t split = 0;
 	for (size_t i = 0; i < count; i++)
 	{
 		const DeadstationWorldTriangle& t = triangles[i];
 		if (slotFor[i] < 0 || t.cell >= cells)
 			continue;
-		const auto& info = g.texSlots[slotFor[i]];
+		WorldMesh::Page& info = m.pages[slotFor[i]];
 		// (where the game will load other texels, anything can come to be cut out: as if mixed)
 		uint16_t animated[16] = {};
-		if (!g.animatedRects.empty() && info.texels != 7)
+		if (!m.animated.empty() && info.texels != 7)
 		{
 			const PageArea area = pageArea(info.depth, info.page, info.clutX, info.clutY);
 			const int perWord = info.depth == 0 ? 4 : info.depth == 1 ? 2 : 1;
-			for (size_t r = 0; r + 4 <= g.animatedRects.size(); r += 4)
+			for (size_t r = 0; r + 4 <= m.animated.size(); r += 4)
 			{
-				const int x0 = (g.animatedRects[r] - area.px) * perWord, x1 = (g.animatedRects[r] + g.animatedRects[r + 2] - area.px) * perWord - 1;
-				const int y0 = g.animatedRects[r + 1] - area.py, y1 = y0 + g.animatedRects[r + 3] - 1;
+				const int x0 = (m.animated[r] - area.px) * perWord, x1 = (m.animated[r] + m.animated[r + 2] - area.px) * perWord - 1;
+				const int y0 = m.animated[r + 1] - area.py, y1 = y0 + m.animated[r + 3] - 1;
 				if (x1 < 0 || x0 > 255 || y1 < 0 || y0 > 255)
 					continue;
 				const uint16_t columns = (uint16_t)(((2u << (std::min(x1, 255) >> 4)) - 1u) & ~((1u << (std::max(x0, 0) >> 4)) - 1u));
@@ -3495,7 +3546,9 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 		{
 			const int ua = std::min({ t.uv[0][0], t.uv[1][0], t.uv[2][0] }), ub = std::max({ t.uv[0][0], t.uv[1][0], t.uv[2][0] });
 			const int va = std::min({ t.uv[0][1], t.uv[1][1], t.uv[2][1] }), vb = std::max({ t.uv[0][1], t.uv[1][1], t.uv[2][1] });
-			worldUses(slotFor[i], ua, va, ub, vb);
+			const uint16_t columns = (uint16_t)(((2u << (ub >> 4)) - 1u) & ~((1u << (ua >> 4)) - 1u));
+			for (int r = va >> 4; r <= (vb >> 4); r++)
+				info.usedCells[r] |= columns;
 		}
 		const auto vertexOf = [&](int n) {
 			return WorldVertex { t.p[n][0], t.p[n][1], t.p[n][2], (int16_t)((int)t.layer * 32 + t.nudge), t.uv[n][0], t.uv[n][1], (uint8_t)(t.raw ? 1 : 0), (uint8_t)slotFor[i], t.rgb[n][0], t.rgb[n][1], t.rgb[n][2], 0, t.light[n][0], t.light[n][1] };
@@ -3555,7 +3608,7 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 			return out;
 		};
 		struct UV { double u, v; };
-		static std::vector<UV> shape, cutTo;
+		std::vector<UV> shape, cutTo;
 		const auto clipTo = [&](int axis, double bound, bool keepBelow) {
 			cutTo.clear();
 			for (size_t n = 0; n < shape.size(); n++)
@@ -3601,14 +3654,17 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 				}
 			}
 	}
-	size_t used = pieces.size() * 3, cutOuts = 0;
+	const size_t used = pieces.size() * 3;
+	size_t cutOuts = 0;
+	for (auto& runs : m.runs)
+		runs.assign(cells, State::WorldRun {});
 	for (const Piece& piece : pieces)
 	{
-		g.worldRuns[piece.kind][piece.cell].count += 3;
+		m.runs[piece.kind][piece.cell].count += 3;
 		cutOuts += piece.kind == 1 || piece.kind == 3 ? 1 : 0;
 	}
 	uint32_t next = 0;
-	for (auto& runs : g.worldRuns)
+	for (auto& runs : m.runs)
 		for (State::WorldRun& r : runs)
 		{
 			r.first = next;
@@ -3616,7 +3672,7 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 			r.count = 0;
 		}
 	uint8_t *map = nullptr;
-	makeBuffer(g.worldBuffer, g.worldMemory, map, std::max<size_t>(used, 3) * sizeof(WorldVertex), vk::BufferUsageFlagBits::eVertexBuffer);
+	makeBuffer(m.buffer, m.memory, map, std::max<size_t>(used, 3) * sizeof(WorldVertex), vk::BufferUsageFlagBits::eVertexBuffer);
 	WorldVertex *out = (WorldVertex *)map;
 	// (each corner knows how big its triangle is, for the light at it: half its longest edge, in 8s)
 	const auto sizeOf = [](const WorldVertex *v, int a, int b) {
@@ -3625,7 +3681,7 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 	};
 	for (Piece& piece : pieces)
 	{
-		State::WorldRun& run = g.worldRuns[piece.kind][piece.cell];
+		State::WorldRun& run = m.runs[piece.kind][piece.cell];
 		const uint8_t size = (uint8_t)std::min(std::sqrt(std::max({ sizeOf(piece.v, 0, 1), sizeOf(piece.v, 1, 2), sizeOf(piece.v, 2, 0) })) / 16.f, 255.f);
 		piece.v[0].a = piece.v[1].a = piece.v[2].a = size;
 		std::memcpy(out + run.first + run.count, piece.v, sizeof(piece.v));
@@ -3633,8 +3689,129 @@ void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigne
 	}
 	DS_LOG("recomp gpu: of %zu polygons' triangles, whole: %zu show nothing, %zu solid, %zu solid beside what's transparent or with specks, %zu cut out; %zu cut along their pages' cells; %zu triangles in all, %zu need a discard",
 			count, classes[0], classes[1], classes[3], classes[2], split, pieces.size(), cutOuts);
-	g.dev.device.unmapMemory(*g.worldMemory);
-	DS_LOG("recomp gpu: a world of %zu triangles in %d of the atlas's slots, %.1f MB", used / 3, (int)g.worldSlots.size(), (double)(used * sizeof(WorldVertex)) / 1048576.0);
+	g.dev.device.unmapMemory(*m.memory);
+	DS_LOG("recomp gpu: a world of %zu triangles in %d of the atlas's slots, %.1f MB", used / 3, (int)std::count_if(m.pages.begin(), m.pages.end(), [](const WorldMesh::Page& p) { return p.used; }),
+			(double)(used * sizeof(WorldVertex)) / 1048576.0);
+}
+
+// the mesh drawn from now on (what's recorded of the last one submitted first; its buffer kept till the GPU's done with it)
+void worldTake(WorldMesh& m)
+{
+	submit();
+	if (g.worldBuffer)
+	{
+		if (g.worldOldBuffer && g.texFrame - g.worldOldFrame <= WorldOldFrames)
+			g.dev.device.waitIdle();
+		g.worldOldBuffer = std::move(g.worldBuffer);
+		g.worldOldMemory = std::move(g.worldMemory);
+		g.worldOldFrame = g.texFrame;
+	}
+	g.worldBuffer = std::move(m.buffer), g.worldMemory = std::move(m.memory);
+	for (int k = 0; k < 6; k++)
+	{
+		g.worldRuns[k] = std::move(m.runs[k]);
+		g.worldRuns[k].resize(m.cells);
+	}
+	// its pages kept, and the sky's, and those of what moves in it lately; the last one's given back
+	g.worldSlots.clear();
+	for (int i = 0; i < TexSlots; i++)
+	{
+		auto& t = g.texSlots[i];
+		if (const WorldMesh::Page *page = m.pages.empty() || !m.pages[i].used ? nullptr : &m.pages[i])
+		{
+			t.texels = page->texels;
+			std::copy(std::begin(page->clearCells), std::end(page->clearCells), t.clearCells);
+			std::copy(std::begin(page->usedCells), std::end(page->usedCells), t.usedCells);
+		}
+		else if (t.kept && t.worldFrame + WorldKeptFrames < g.texFrame && std::find(g.skySlots.begin(), g.skySlots.end(), i) == g.skySlots.end())
+			t.kept = false;
+		if (t.kept)
+			g.worldSlots.push_back(i);
+	}
+}
+
+// A mesh made ready beside the one drawn (deadstation_world_load_ahead): sorted on a thread of its own, which says it's done
+struct WorldAhead
+{
+	WorldMesh mesh;
+	std::atomic<bool> done { false };
+	bool failed = false;	// (no memory for a second one)
+};
+std::shared_ptr<WorldAhead> worldAhead;			// (the render thread's)
+std::atomic<uint32_t> worldAheadAsked { 0 }, worldAheadDone { 0 };
+
+// the one being made, if any, waited for and dropped
+void worldAheadDrop()
+{
+	if (!worldAhead)
+		return;
+	while (!worldAhead->done)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	worldAhead.reset();
+}
+
+void bWorldLoad(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells)
+{
+	worldAheadDrop();
+	if (!g.ready)
+		return;
+	submit();
+	g.dev.device.waitIdle();
+	g.worldBuffer.reset();
+	g.worldMemory.reset();
+	WorldMesh m;
+	m.triangles = triangles, m.count = count, m.cells = cells;
+	if (count != 0)
+	{
+		if (anyCpuNewer())
+			flushUploads();
+		worldPages(m);
+		worldMake(m);
+	}
+	worldTake(m);
+}
+
+void bWorldLoadAhead(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells, uint32_t asked)
+{
+	worldAheadDrop();
+	if (!g.ready || count == 0)
+	{
+		worldAheadDone = asked;
+		return;
+	}
+	if (anyCpuNewer())
+		flushUploads();
+	worldAhead = std::make_shared<WorldAhead>();
+	WorldMesh& m = worldAhead->mesh;
+	m.triangles = triangles, m.count = count, m.cells = cells;
+	worldPages(m);
+	std::thread([asked, ahead = worldAhead] {
+		(void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);	// (after what draws)
+		try
+		{
+			worldMake(ahead->mesh);
+		}
+		catch (const std::exception&)
+		{
+			ahead->failed = true;
+		}
+		ahead->done = true;
+		worldAheadDone = asked;
+	}).detach();
+}
+
+void bWorldShow()
+{
+	if (!worldAhead)
+		return;
+	const std::shared_ptr<WorldAhead> ahead = worldAhead;
+	while (!ahead->done)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	worldAhead.reset();
+	if (ahead->failed)
+		bWorldLoad(ahead->mesh.triangles, ahead->mesh.count, ahead->mesh.cells);
+	else
+		worldTake(ahead->mesh);
 }
 
 // the world's tint and fog, for what's drawn with the mesh's shaders, and a module's own shaders' numbers: which, 0 none, 1 the solid mesh's, 2 for the rest
@@ -3725,7 +3902,9 @@ void bWorldDraw(const DeadstationWorldCamera& camera, const uint16_t *cells, int
 			continue;
 		const auto& runs = g.worldRuns[kind];
 		const uint16_t *order = cutOut ? cells : inBufferOrder.data();
-		uint32_t key = (cutOut ? World : kind >= 4 ? (lit ? WorldOwnEdge : WorldEdge) : (lit ? WorldOwnSolid : WorldOpaque)) | SceneBit | stencilBits() | 2u << 20;
+		uint32_t key = (cutOut ? World : kind >= 4 ? (lit ? WorldOwnEdge : WorldEdge) : (lit ? WorldOwnSolid : WorldOpaque)) | SceneBit | stencilBits() | ((parts & 16) != 0 ? 1u : 2u) << 20;
+		if ((parts & (8 | 16)) != 0)
+			key |= (uint32_t)((parts & 8) != 0 ? BlockBlend : OverBlend) << 4;
 		if (!twoSided)
 			key |= CullBit;
 		if ((parts & 4) != 0)
@@ -3773,6 +3952,7 @@ void bWorldSkyLoad(const DeadstationWorldTriangle *triangles, size_t count)
 	g.skyBuffer.reset();
 	g.skyMemory.reset();
 	g.skyVertices = 0;
+	g.skySlots.clear();
 	if (count == 0)
 		return;
 	uint8_t *map = nullptr;
@@ -3795,6 +3975,8 @@ void bWorldSkyLoad(const DeadstationWorldTriangle *triangles, size_t count)
 		const int slot = flat ? 0 : worldSlot(t.page, t.clut);
 		if (slot < 0)
 			continue;
+		if (!flat && std::find(g.skySlots.begin(), g.skySlots.end(), slot) == g.skySlots.end())
+			g.skySlots.push_back(slot);
 		if (!flat)
 			worldUses(slot, std::min({ t.uv[0][0], t.uv[1][0], t.uv[2][0] }), std::min({ t.uv[0][1], t.uv[1][1], t.uv[2][1] }), std::max({ t.uv[0][0], t.uv[1][0], t.uv[2][0] }), std::max({ t.uv[0][1], t.uv[1][1], t.uv[2][1] }));
 		for (int j = 0; j < 3; j++)
@@ -4103,6 +4285,8 @@ int presentVram(int dx, int dy, int w, int h)
 	decodePending();
 	g.quickDecodes = 0;
 	g.texFrame++;
+	if (g.worldOldBuffer && g.texFrame - g.worldOldFrame > WorldOldFrames)
+		g.worldOldBuffer.reset(), g.worldOldMemory.reset();
 	// the GPU's commands since the last frame go in the frame's submission (one submission a frame)
 	endPass();
 	Slot& s = g.slots[g.current];
@@ -4270,7 +4454,7 @@ enum Op : uint8_t
 {
 	OpFilter, OpSemi, OpMask, OpWindow, OpFrameIs3D, OpTriangles, OpWorldDraw, OpWorldSky, OpWorldQuads, OpFog, OpSceneWhole, OpWorldLights, OpGlows, OpTint, OpModulation, OpFill, OpCopy, OpFlatTri, OpGouraudTri, OpTexTri, OpShadedTexTri,
 	OpFlatRect, OpTexRect, OpTexRectScaled, OpLine, OpShadedLine, OpVramWrite, OpTransferIn, OpArea, OpPresentVram,
-	OpPresentCpu, OpPresentBlank, OpCall, OpInit, OpTriDepth, OpPrecise, OpWorldData
+	OpPresentCpu, OpPresentBlank, OpCall, OpPost, OpInit, OpTriDepth, OpPrecise, OpWorldData
 };
 struct F4 { int on; float z0, z1, z2; };
 struct FogOp { float nearZ, farZ, most, r, g, b; };
@@ -4369,6 +4553,12 @@ void call(std::function<void()> f)
 	std::unique_lock<std::mutex> hold(m);
 	cv.wait(hold, [&] { return c.done; });
 	blockedNs += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count();
+}
+// the same, not waited for
+void post(std::function<void()> f)
+{
+	put(OpPost, new std::function<void()>(std::move(f)));
+	bounded();
 }
 // PSXRecomp's VRAM brought up to date (one call), for reads from it
 void freshen()
@@ -4551,6 +4741,12 @@ void run(const std::vector<uint8_t>& batch)
 				c->done = true;
 			}
 			cv.notify_all();
+			break;
+		}
+		case OpPost:
+		{
+			const std::unique_ptr<std::function<void()>> f(get<std::function<void()> *>(p));
+			(*f)();
 			break;
 		}
 		case OpInit: bInit(get<uint16_t *>(p)); break;
@@ -4895,7 +5091,7 @@ void psx_gpu_release()
 	g.setLayout.reset();
 	g.sampler.reset();
 	g.samplerFiltered.reset();
-	g.vert.reset(), g.flat.reset(), g.tex.reset(), g.cached.reset(), g.cachedOpaque.reset(), g.leanVert.reset(), g.worldVert.reset(), g.world.reset(), g.worldOpaque.reset(), g.worldOwnVert.reset(), g.worldOwn.reset(), g.worldSkyVert.reset(), g.worldSky.reset(), g.worldOwnEdge.reset(), g.worldEdge.reset(), g.skyBuffer.reset(), g.skyMemory.reset(), g.worldLayout.reset(), g.worldBuffer.reset(), g.worldMemory.reset(), g.lean.reset(),
+	g.vert.reset(), g.flat.reset(), g.tex.reset(), g.cached.reset(), g.cachedOpaque.reset(), g.leanVert.reset(), g.worldVert.reset(), g.world.reset(), g.worldOpaque.reset(), g.worldOwnVert.reset(), g.worldOwn.reset(), g.worldSkyVert.reset(), g.worldSky.reset(), g.worldOwnEdge.reset(), g.worldEdge.reset(), g.skyBuffer.reset(), g.skyMemory.reset(), g.worldLayout.reset(), g.worldBuffer.reset(), g.worldMemory.reset(), g.worldOldBuffer.reset(), g.worldOldMemory.reset(), g.lean.reset(),
 			g.leanOpaque.reset(), g.decode.reset(), g.rectVert.reset(), g.blit.reset(), g.pack.reset();
 	g.atlasFramebuffer.reset(), g.decodeFramebuffer.reset(), g.atlasPass.reset(), g.atlasDecodePass.reset();
 	g.drawFramebuffer.reset(), g.colorFramebuffer.reset(), g.packFramebuffer.reset();
@@ -5082,6 +5278,25 @@ extern "C" void deadstation_world_load(const DeadstationWorldTriangle *triangles
 		rt::call([=] { bWorldLoad(triangles, count, cells); });
 	else
 		bWorldLoad(triangles, count, cells);
+}
+extern "C" void deadstation_world_load_ahead(const DeadstationWorldTriangle *triangles, size_t count, unsigned cells)
+{
+	const uint32_t asked = ++worldAheadAsked;
+	if (rt::on)
+		rt::post([=] { bWorldLoadAhead(triangles, count, cells, asked); });
+	else
+		bWorldLoadAhead(triangles, count, cells, asked);
+}
+extern "C" int deadstation_world_ahead_ready(void)
+{
+	return worldAheadDone == worldAheadAsked ? 1 : 0;
+}
+extern "C" void deadstation_world_show(void)
+{
+	if (rt::on)
+		rt::post([] { bWorldShow(); });
+	else
+		bWorldShow();
 }
 // (to measure with, by a module: kinds of the mesh left out, by bit)
 int deadstation_world_skip = 0;

@@ -16,6 +16,9 @@ void deadstation_depth_only(const DeadstationGlow *, size_t) {}
 void deadstation_flat(const DeadstationGlow *, size_t) {}
 void deadstation_tint(int, int, int) {}
 void deadstation_world_load(const DeadstationWorldTriangle *, size_t, unsigned) {}
+void deadstation_world_load_ahead(const DeadstationWorldTriangle *, size_t, unsigned) {}
+int deadstation_world_ahead_ready(void) { return 1; }
+void deadstation_world_show(void) {}
 void deadstation_world_draw(const DeadstationWorldCamera *, const uint16_t *, size_t, int) {}
 void deadstation_world_animated(const int16_t *, size_t) {}
 void deadstation_world_shaders(const DeadstationWorldShaders *) {}
