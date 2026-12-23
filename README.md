@@ -134,6 +134,9 @@ Installed modules are in `<DEADSTATION_HOME>/recomp/<id>/`. When a game's core i
 while it plays, so the emulator never starts. The port layer makes PSXRecomp's arguments, and runs it with `<DEADSTATION_HOME>/recomp-data/<id>/` as its
 folder: memory cards, caches and everything else it writes go there, and nothing outside those two folders. Deleting a module removes both.
 
+The Vulkan driver's cache there (`pipelines.cache`) is checked before the driver is given it (`brick/pipeline_cache.h`): one that is damaged, cut short, another
+driver's or an older version's is deleted and made anew, as is one the last run ended reading.
+
 Any error of a module's ends its run: it cannot start, it crashes, it exits with anything but 0, or it does not answer `pause`. Deadstation shows the
 error with one button, `A TRY EMULATOR CORE`. The game's core becomes the emulator and the game starts again in it. The player can switch back in Options,
 and update or delete the module in the Recomp Store.
@@ -167,3 +170,8 @@ The store's list picks up your latest release the next time it is rebuilt: on a 
 ## Licences
 
 PolyForm Noncommercial 1.0.0 (`LICENSE`); `THIRD_PARTY_NOTICES.md` lists what it builds on.
+
+Read for our own version, no code of theirs here:
+
+- [Deadcast](https://github.com/tyrannotorus/emulator-dreamcast-deadcast) by tyrannotorus: checking the driver's cache before its use
+- [Flycast](https://github.com/flyinghead/flycast) by flyinghead: the basis for Deadcast

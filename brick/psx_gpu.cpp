@@ -4,6 +4,7 @@
 // Primitives are batched into one render pass; uploads, copies, packs and readbacks end it. Frames are shown straight
 // from the scaled image. The CPU's copy of VRAM (PSXRecomp's) is written by uploads and refreshed on readbacks.
 #include "psx_gpu.h"
+#include "pipeline_cache.h"
 #include "replay.h"
 
 extern "C" uint32_t psx_gpu_source_addr(void);	// patch 0028
@@ -636,18 +637,10 @@ vk::Pipeline pipeline(uint32_t key)
 
 constexpr const char *PipelineKeysFile = "pipelines.keys", *PipelineCacheFile = "pipelines.cache";
 
-// the driver's cache from the card (anything it can't use it ignores), and the list built on a thread of its own
+// the driver's cache from the card, checked (pipeline_cache.h), and the list built on a thread of its own
 void startPipelines()
 {
-	std::vector<char> cached;
-	if (FILE *f = std::fopen(PipelineCacheFile, "rb"))
-	{
-		char chunk[65536];
-		size_t n;
-		while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0)
-			cached.insert(cached.end(), chunk, chunk + n);
-		std::fclose(f);
-	}
+	const std::vector<uint8_t> cached = deadstation::pipelinecache::load(PipelineCacheFile, g.dev.physicalDevice);
 	g.pipelineCache = g.dev.device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo(vk::PipelineCacheCreateFlags(), cached.size(), cached.data()));
 	std::vector<uint32_t> keys;
 	if (FILE *f = std::fopen(PipelineKeysFile, "r"))
@@ -680,6 +673,7 @@ void startPipelines()
 			if (!kept)
 				kept = std::move(made);
 		}
+		deadstation::pipelinecache::done(PipelineCacheFile);
 		DS_LOG("recomp gpu: pipelines built ahead of use in %.0f ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
 	});
 }
@@ -693,14 +687,8 @@ void finishPipelines()
 		g.pipelineWarmer.join();
 	if (!g.pipelineCache)
 		return;
-	const std::vector<uint8_t> data = g.dev.device.getPipelineCacheData(*g.pipelineCache);
-	if (FILE *f = std::fopen("pipelines.cache.new", "wb"))
-	{
-		const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-		std::fclose(f);
-		if (written)
-			std::rename("pipelines.cache.new", PipelineCacheFile);
-	}
+	deadstation::pipelinecache::save(PipelineCacheFile, g.dev.device.getPipelineCacheData(*g.pipelineCache));
+	deadstation::pipelinecache::done(PipelineCacheFile);
 	if (g.pipelineKeysNew)
 	{
 		std::vector<uint32_t> keys;
