@@ -4,6 +4,7 @@
 // Primitives are batched into one render pass; uploads, copies, packs and readbacks end it. Frames are shown straight
 // from the scaled image. The CPU's copy of VRAM (PSXRecomp's) is written by uploads and refreshed on readbacks.
 #include "psx_gpu.h"
+#include "pipeline_cache.h"
 #include "replay.h"
 
 extern "C" uint32_t psx_gpu_source_addr(void);	// patch 0028
@@ -636,18 +637,10 @@ vk::Pipeline pipeline(uint32_t key)
 
 constexpr const char *PipelineKeysFile = "pipelines.keys", *PipelineCacheFile = "pipelines.cache";
 
-// the driver's cache from the card (anything it can't use it ignores), and the list built on a thread of its own
+// the driver's cache from the card, checked (pipeline_cache.h), and the list built on a thread of its own
 void startPipelines()
 {
-	std::vector<char> cached;
-	if (FILE *f = std::fopen(PipelineCacheFile, "rb"))
-	{
-		char chunk[65536];
-		size_t n;
-		while ((n = std::fread(chunk, 1, sizeof(chunk), f)) > 0)
-			cached.insert(cached.end(), chunk, chunk + n);
-		std::fclose(f);
-	}
+	const std::vector<uint8_t> cached = deadstation::pipelinecache::load(PipelineCacheFile, g.dev.physicalDevice);
 	g.pipelineCache = g.dev.device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo(vk::PipelineCacheCreateFlags(), cached.size(), cached.data()));
 	std::vector<uint32_t> keys;
 	if (FILE *f = std::fopen(PipelineKeysFile, "r"))
@@ -680,6 +673,7 @@ void startPipelines()
 			if (!kept)
 				kept = std::move(made);
 		}
+		deadstation::pipelinecache::done(PipelineCacheFile);
 		DS_LOG("recomp gpu: pipelines built ahead of use in %.0f ms", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
 	});
 }
@@ -693,14 +687,8 @@ void finishPipelines()
 		g.pipelineWarmer.join();
 	if (!g.pipelineCache)
 		return;
-	const std::vector<uint8_t> data = g.dev.device.getPipelineCacheData(*g.pipelineCache);
-	if (FILE *f = std::fopen("pipelines.cache.new", "wb"))
-	{
-		const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-		std::fclose(f);
-		if (written)
-			std::rename("pipelines.cache.new", PipelineCacheFile);
-	}
+	deadstation::pipelinecache::save(PipelineCacheFile, g.dev.device.getPipelineCacheData(*g.pipelineCache));
+	deadstation::pipelinecache::done(PipelineCacheFile);
 	if (g.pipelineKeysNew)
 	{
 		std::vector<uint32_t> keys;
@@ -2707,14 +2695,17 @@ bool init()
 		}
 		makeBuffer(g.readback, g.readbackMemory, g.readbackMap, (vk::DeviceSize)VramW * VramH * 2, vk::BufferUsageFlagBits::eTransferDst);
 
-		// the native scene: the panel's size, a depth format; blits between it and VRAM (scaled both ways, filtered)
+		// the native scene: a PlayStation's 4:3, the largest the screen holds (Panel::picture: all of the Brick's 1024 x 768 and an
+		// RG40XXH's 640 x 480, 640 x 480 of an RG SP's 720 x 480), a depth format; blits between it and VRAM (scaled both ways,
+		// filtered). Where the screen is wider, a frame goes through the page's pass and its black bars, never straight into a page
+		// (Video::pageForFrame: a frame the page's size only)
 		{
 			const char *perspective = getenv("DEADSTATION_SCENE_W");
 			g.scenePerspective = perspective == nullptr || strcmp(perspective, "0") != 0;
 			const char *env = getenv("DEADSTATION_SCENE");
 			g.sceneOn = env == nullptr || strcmp(env, "0") != 0;
-			const vk::Extent2D panel = video.panel().extent();
-			g.sceneW = panel.width > 0 ? panel.width : 1024, g.sceneH = panel.height > 0 ? panel.height : 768;
+			const vk::Extent2D picture = video.panel().picture().extent;
+			g.sceneW = picture.width > 0 ? picture.width : 1024, g.sceneH = picture.height > 0 ? picture.height : 768;
 			// with a stencil (the mask bit) first
 			for (vk::Format f : { vk::Format::eD32SfloatS8Uint, vk::Format::eD24UnormS8Uint, vk::Format::eD32Sfloat, vk::Format::eD16Unorm, vk::Format::eX8D24UnormPack32 })
 				if (g.dev.physicalDevice.getFormatProperties(f).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment)

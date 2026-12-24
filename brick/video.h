@@ -1,5 +1,7 @@
-// The core's frames to the screen through Vulkan: each frame is uploaded into a texture and drawn,
-// filtered, over a whole page of fb0 (panel.h), 4:3 as the PlayStation's picture is.
+// The core's frames to the screen through Vulkan: each frame is uploaded into a texture and drawn, filtered, into a page of
+// fb0 (panel.h), 4:3 as the PlayStation's picture is: the whole page where it is 4:3 (the Brick, the RG40XXH), else centred
+// with black either side (an RG SP's 720 x 480). The Vulkan driver: the Brick's through its system loader, an H700's
+// opened directly (device.h).
 #pragma once
 #include "panel.h"
 
@@ -130,6 +132,12 @@ private:
 		vk::UniqueImage depth;
 		vk::UniqueDeviceMemory depthMemory;
 		vk::UniqueImageView depthView;
+		// (apart: the frame and the layer drawn in a picture of its own first)
+		vk::UniqueImage picture;
+		vk::UniqueDeviceMemory pictureMemory;
+		vk::UniqueImageView pictureView;
+		vk::UniqueFramebuffer pictureFramebuffer;
+		vk::DescriptorSet pictureSet;
 		bool timed = false;		// its timestamps written (gpuTimes)
 	};
 	// the GPU's time for each page's commands: begin, after the layer's own passes, end (DEADSTATION_PERF)
@@ -144,7 +152,7 @@ private:
 	uint32_t memoryType(uint32_t bits, vk::MemoryPropertyFlags flags) const;
 	void makeTextures(Format format);
 	vk::UniquePipeline makePipeline(const uint32_t *vert, size_t vertSize, const uint32_t *frag, size_t fragSize,
-			vk::PipelineLayout layout, vk::PrimitiveTopology topology);
+			vk::PipelineLayout layout, vk::PrimitiveTopology topology, vk::Rect2D picture);
 	struct External
 	{
 		vk::ImageView view;
@@ -168,12 +176,20 @@ private:
 	vk::UniqueSampler sampler;
 	vk::UniqueDescriptorPool descriptorPool;
 	vk::UniqueCommandPool commandPool;
-	Page pages[Panel::Pages];
+	Page pages[Panel::MaxPages];
 	uint32_t next = 0;
 	Format textureFormat = Format::RGB565;
 	bool texturesMade = false;
+	// an H700's malisx2 (VK_EXT_host_image_copy): each frame written into its page's texture by the CPU, not copied in by
+	// the GPU (a pass a texel there: about 5 ms of its time a 640 x 480 frame)
+	bool hostCopy = false;
 	bool isReady = false;
 	bool layered = false;
+	bool bars = false;		// the picture narrower than the page: black either side (init)
+	// a layer where the page has bars (an RG SP's): the frame and the layer drawn in a 4:3 picture of their own, the size the layer is
+	// given (layerTarget), then that placed in the page between its bars. Every module draws a PlayStation's 4:3, whatever the screen
+	bool apart = false;
+	vk::UniquePipeline apartPipeline;	// the frame into such a picture, all of it
 	vk::Format depthFormat = vk::Format::eUndefined;
 	VideoLayer *layer = nullptr;
 

@@ -10,6 +10,7 @@
 // Deadstation starts a module as <exec> <disc> [--set key=value]...: PSXRecomp's own arguments are made here. The module's
 // files are all in $DEADSTATION_HOME/recomp-data/<id>/, the runtime's folder as it sees it; what it only reads stays beside
 // the executable.
+#include "device.h"
 #include "host_link.h"
 #include "log.h"
 #include "psx_gpu.h"
@@ -39,11 +40,14 @@ namespace
 
 constexpr const char *ControlPrefix = "control.";
 
-// the Brick's inputs by their labels, as PSXRecomp's input.ini names them (SDL's names go by a button's place on the pad)
+// the handheld's inputs by their labels, as PSXRecomp's input.ini names them (SDL's names go by a button's place on the pad:
+// the Brick's and an H700's alike, its SDL mapping ANBERNIC-keys's own). L3 and R3, an H700's stick clicks, are the Brick's
+// FN1 and FN2.
 const std::map<std::string, std::string> Sources {
 	{ "A", "b" }, { "B", "a" }, { "X", "y" }, { "Y", "x" }, { "L1", "leftshoulder" }, { "R1", "rightshoulder" },
 	{ "L2", "lefttrigger" }, { "R2", "righttrigger" }, { "SELECT", "back" }, { "START", "start" }, { "FN1", "leftstick" },
-	{ "FN2", "rightstick" }, { "UP", "dpup" }, { "DOWN", "dpdown" }, { "LEFT", "dpleft" }, { "RIGHT", "dpright" },
+	{ "FN2", "rightstick" }, { "L3", "leftstick" }, { "R3", "rightstick" }, { "UP", "dpup" }, { "DOWN", "dpdown" },
+	{ "LEFT", "dpleft" }, { "RIGHT", "dpright" },
 };
 // the PlayStation's controls: their keys, input.ini's names and their inputs with nothing declared
 struct Control
@@ -57,6 +61,8 @@ const Control Controls[] {
 	{ "cross", "cross", "B" }, { "circle", "circle", "A" }, { "square", "square", "Y" }, { "triangle", "triangle", "X" },
 	{ "l1", "l1", "L1" }, { "r1", "r1", "R1" }, { "l2", "l2", "L2" }, { "r2", "r2", "R2" },
 	{ "select", "select", "SELECT" }, { "start", "start", "START" },
+	// the DualShock's stick clicks: an H700's (none on the Brick unless a module says)
+	{ "l3", "l3", "" }, { "r3", "r3", "" },
 };
 
 // the arguments' (read before this file's other globals are made)
@@ -84,6 +90,9 @@ bool (*liveSetting)(const char *key, const char *value) = nullptr;
 // the arguments, as early as anything can read the settings they make (some of the runtime's are read before main)
 __attribute__((constructor(101))) void arguments(int argc, char **argv, char **)
 {
+	// the handheld's largest (host.cpp): the runtime's VRAM at twice the PlayStation's, whatever a module's settings say
+	// (PSX_INTERNAL_RESOLUTION given from outside: tests)
+	setenv("PSX_INTERNAL_RESOLUTION", "480", 0);
 	if (deadstation_module_start != nullptr)
 		deadstation_module_start();
 	for (int i = 1; i < argc; i++)
@@ -131,7 +140,11 @@ void writeInput()
 	for (const Control& control : Controls)
 	{
 		const auto chosen = controls().find(control.key);
-		const std::string inputs = chosen != controls().end() ? chosen->second : control.inputs;
+		std::string inputs = chosen != controls().end() ? chosen->second : control.inputs;
+		if (chosen == controls().end() && deadstation::device::h700() && std::strcmp(control.key, "l3") == 0)
+			inputs = "L3";
+		else if (chosen == controls().end() && deadstation::device::h700() && std::strcmp(control.key, "r3") == 0)
+			inputs = "R3";
 		std::string sources;
 		size_t start = 0;
 		while (start <= inputs.size())
@@ -144,7 +157,7 @@ void writeInput()
 		}
 		file << control.ini << " = " << sources << "\n";
 	}
-	file << "l3 =\nr3 =\nls_up = lefty-\nls_down = lefty+\nls_left = leftx-\nls_right = leftx+\n"
+	file << "ls_up = lefty-\nls_down = lefty+\nls_left = leftx-\nls_right = leftx+\n"
 			"rs_up = righty-\nrs_down = righty+\nrs_left = rightx-\nrs_right = rightx+\n";
 }
 
@@ -289,6 +302,7 @@ void hold()
 	Video& video = hostVideo();
 	video.panel().drain();
 	const bool pictures = toPanelSize(video);
+	hostMotorOff();
 	psx_host_audio_hold(1);
 	say("paused");
 	DS_LOG("recomp module: paused");
@@ -341,6 +355,8 @@ void hostLinkPoll()
 
 extern "C" int __wrap_main(int, char **argv)
 {
+	// the handheld (an unknown one ends the module here, with the reason in its log)
+	DS_LOG("recomp module on %s", deadstation::device::platformName());
 	if (const char *fds = std::getenv("DEADUI_HOST"); fds == nullptr || std::sscanf(fds, "%d,%d", &in, &out) != 2)
 	{
 		in = out = -1;

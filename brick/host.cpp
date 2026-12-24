@@ -2,6 +2,7 @@
 // go to the Vulkan presenter (video.h: fb0's pages, as Deadstation's own). SDL has no
 // video here (PSXRecomp patch 0010), so that it never takes fb0. The runtime calls psx_host_present (patch 0007) with each
 // frame's active display rect, ARGB8888 rows.
+#include "device.h"
 #include "host_link.h"
 #include "log.h"
 #include "psx_gpu.h"
@@ -9,6 +10,7 @@
 #include "video.h"
 
 #include <SDL.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <sys/klog.h>
 
@@ -218,9 +220,36 @@ void profileWrite()
 }
 // a host crash: where (pc, lr, the faulting address, the executable's load address) into the log, then the
 // runtime's own handler (installed after ours at its start, so chained from the first frame on)
+// An H700's vibration motor, on or off by its power chip as NextUI's PLAT_setRumble drives it (its SDL pad has no rumble).
+// PSXRecomp renews a DualShock's motors every vblank for 100 ms (update_controller_rumble, SDL_GameControllerRumble): the
+// motor on while they run, off when they stop or that time is up (hostMotorCheck, after each frame), under Deadstation's
+// menu, at the end and at a crash. The Brick's rumble is SDL's, as before.
+constexpr const char *MotorSwitch = "/sys/class/power_supply/axp2202-battery/moto";
+std::atomic<bool> motorOn { false };
+std::atomic<int64_t> motorUntil { 0 };		// steady clock, ns
+int64_t steadyNs()
+{
+	timespec t {};
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+// (async-signal-safe: open, write and close only)
+void motorSwitch(bool on)
+{
+	const int fd = open(MotorSwitch, O_WRONLY | O_CLOEXEC);
+	if (fd >= 0)
+	{
+		(void)!write(fd, on ? "1" : "0", 1);
+		close(fd);
+	}
+	motorOn = on;
+}
+
 struct sigaction previousSegv;
 void onSegv(int sig, siginfo_t *info, void *context)
 {
+	if (motorOn)
+		motorSwitch(false);
 	const ucontext_t *uc = (const ucontext_t *)context;
 	char line[256];
 	uintptr_t base = 0;
@@ -257,6 +286,7 @@ void hostTeardown()
 		std::this_thread::sleep_for(std::chrono::seconds(3));
 		_exit(stopCode);
 	}).detach();
+	hostMotorOff();
 	psx_gpu_stop();
 	if (video.ready())
 	{
@@ -324,6 +354,10 @@ struct Ending
 } ending;
 }
 
+// the rate a module's game runs at: the emulator's for an NTSC game (the Brick's panel at 789 lines a frame), the panel
+// brought as near it as it goes (Panel::matchRate)
+constexpr double GameRate = 59.85;
+
 Video& hostVideo()
 {
 	if (!tried)
@@ -334,6 +368,19 @@ Video& hostVideo()
 		sa.sa_sigaction = onSegv;
 		sa.sa_flags = SA_SIGINFO;
 		sigaction(SIGSEGV, &sa, &previousSegv);
+		// An H700's motor off, in case an earlier run left it on, and again if this one's told to end by a signal (the
+		// host's last resort, or Deadstation itself gone): it stays as it's left.
+		if (deadstation::device::h700())
+		{
+			motorSwitch(false);
+			struct sigaction st = {};
+			st.sa_handler = [](int sig) {
+				motorSwitch(false);
+				signal(sig, SIG_DFL);
+				raise(sig);
+			};
+			sigaction(SIGTERM, &st, nullptr);
+		}
 		// Every interrupt on this device lands on core 0 (the SD card, Wi-Fi, the display, the GPU): the game's threads, all started from here on, keep to the other three.
 		if (sysconf(_SC_NPROCESSORS_ONLN) >= 4)
 		{
@@ -354,8 +401,11 @@ Video& hostVideo()
 				fclose(f);
 			}
 		}
-		// DEADSTATION_RESOLUTION=1024: fb0 at the panel's own size; 640 or 320: that, at 4:3, the display engine scaling it up (the module's Resolution setting picks it)
+		// the handheld's largest: fb0 at the screen's own size (the Brick's 1024 x 768, an H700's), the runtime's VRAM at twice the
+		// PlayStation's (host_link.cpp), whatever an earlier module version's Resolution setting kept. DEADSTATION_RESOLUTION=640 or
+		// 320 (tests, the Brick): that, at 4:3, the display engine scaling it up.
 		const char *res = getenv("DEADSTATION_RESOLUTION");
+		const bool small = deadstation::device::brick() && res != nullptr && (strcmp(res, "640") == 0 || strcmp(res, "320") == 0);
 		std::string error;
 		moduleLayer = deadstation_module_layer != nullptr ? deadstation_module_layer() : nullptr;
 		const bool layered = moduleLayer != nullptr;
@@ -363,7 +413,7 @@ Video& hostVideo()
 		// DEADSTATION_ASYNC_SUBMIT (comparisons): the driver's submissions on a thread of their own. Off: PowerVR's driver
 		// holds one lock per process across a submission, so the module's other Vulkan calls wait for it anyway.
 		video.setAsyncSubmit(getenv("DEADSTATION_ASYNC_SUBMIT") != nullptr);
-		const bool ready = video.init(res != nullptr && strcmp(res, "1024") == 0, true, error, 1280, 1024, layered, res != nullptr && strcmp(res, "320") == 0 ? 320 : 640);
+		const bool ready = video.init(!small, true, error, 1280, 1024, layered, small && strcmp(res, "320") == 0 ? 320 : 640);
 		if (ready)
 			atexit(hostTeardown);
 		// the panel at the game's rate (Panel::matchRate), the frames paced at the panel's own (DEADSTATION_PANEL_PACING=0: neither, the PlayStation's 59.94 Hz, a frame repeated
@@ -371,7 +421,7 @@ Video& hostVideo()
 		const char *pacing = getenv("DEADSTATION_PANEL_PACING");
 		if (ready && (pacing == nullptr || strcmp(pacing, "0") != 0))
 		{
-			video.panel().matchRate();
+			video.panel().matchRate(GameRate);
 			deadstation_frame_period_ms = 1000.0 / video.panel().refreshRate();
 			psx_host_set_frame_period_ms(deadstation_frame_period_ms);
 		}
@@ -388,9 +438,17 @@ Video& hostVideo()
 	return video;
 }
 
+void hostMotorOff()
+{
+	if (motorOn)
+		motorSwitch(false);
+}
+
 // after each frame shown (from the CPU's pixels here, or the GPU's image in psx_gpu.cpp)
 void hostFrameShown(int width, int height, bool newFrame)
 {
+	if (motorOn && steadyNs() >= motorUntil)
+		motorSwitch(false);
 	perfGameFrames += newFrame, fpsGameFrames += newFrame;
 	if (showFps && !fpsHeld)
 	{
@@ -565,4 +623,17 @@ extern "C" int psx_host_present(const uint32_t *pixels, int width, int height)
 	hostFrameShown(width, height, true);
 	hostInput();
 	return 1;
+}
+
+extern "C" int __real_SDL_GameControllerRumble(SDL_GameController *controller, Uint16 low, Uint16 high, Uint32 ms);
+extern "C" int __wrap_SDL_GameControllerRumble(SDL_GameController *controller, Uint16 low, Uint16 high, Uint32 ms)
+{
+	if (!deadstation::device::h700())
+		return __real_SDL_GameControllerRumble(controller, low, high, ms);
+	const bool on = (low != 0 || high != 0) && ms != 0;
+	if (on)
+		motorUntil = steadyNs() + (int64_t)ms * 1000000;
+	if (on != motorOn)
+		motorSwitch(on);
+	return 0;
 }

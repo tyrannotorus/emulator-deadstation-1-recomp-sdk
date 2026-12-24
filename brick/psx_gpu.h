@@ -23,6 +23,8 @@ void hostCounterCells(const std::string& file);
 bool hostHideFps();
 // the guest going on after the menu: the time held is not the game's, in any count
 void hostMenuClosed();
+// an H700's vibration motor off (under Deadstation's menu, at the end); on and off otherwise by the game's rumble
+void hostMotorOff();
 // the GPU's Vulkan objects destroyed (before the presenter's device): at the module's end, or the driver keeps them
 void psx_gpu_release();
 // the render thread (psx_gpu.cpp) stopped after the work handed to it: before any Vulkan call from another thread
